@@ -1,10 +1,18 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:netcatty_mobile/application/live_activity_controller.dart';
 import 'package:netcatty_mobile/application/session_controller.dart';
+import 'package:netcatty_mobile/application/vault_controller.dart';
 import 'package:netcatty_mobile/domain/models/host.dart';
 import 'package:netcatty_mobile/domain/models/settings.dart';
 import 'package:netcatty_mobile/infrastructure/ssh/shell_command_capture.dart';
 import 'package:netcatty_mobile/infrastructure/ssh/ssh_service.dart';
+import 'package:netcatty_mobile/infrastructure/storage/vault_repository.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xterm2/xterm.dart';
 
 ActiveTerminalSession _session(String id, String label, {String? distro}) =>
@@ -22,7 +30,141 @@ ActiveTerminalSession _session(String id, String label, {String? distro}) =>
       keyboardInteractive: null,
     );
 
+class _Sessions extends SessionController {
+  _Sessions(Ref ref)
+      : super(SshService(), ref.read(vaultControllerProvider.notifier), ref) {
+    state = SessionState(sessions: [_session('active', 'Server')]);
+  }
+}
+
 void main() {
+  group('Catty background alerts', () {
+    const channel = MethodChannel('app.netcatty.mobile/live_activity');
+    final ios = TargetPlatformVariant.only(TargetPlatform.iOS);
+    final calls = <MethodCall>[];
+    Future<LiveActivityController> start(
+      WidgetTester tester, {
+      AppSettings settings = const AppSettings(),
+      Future<Object?> Function()? onSync,
+    }) async {
+      calls.clear();
+      SharedPreferences.setMockInitialValues({});
+      final repository = await VaultRepository.open();
+      await repository.saveSettings(settings);
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        if (call.method == 'sync') return onSync?.call();
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await tester.pumpWidget(ProviderScope(overrides: [
+        vaultRepositoryProvider.overrideWithValue(repository),
+        sessionControllerProvider.overrideWith(_Sessions.new),
+      ], child: const SizedBox.shrink()));
+      final container = ProviderScope.containerOf(
+          tester.element(find.byType(SizedBox)),
+          listen: false);
+      final controller = container.read(liveActivityControllerProvider);
+      await tester.pump();
+      return controller;
+    }
+
+    CattyAlert event(String kind) => CattyAlert(
+          kind: kind,
+          title: kind,
+          body: 'private details',
+          sessionId: 'active',
+        );
+
+    testWidgets('island handles each alert without a second banner',
+        (tester) async {
+      final controller = await start(tester);
+      controller.cattyStatus(event('running'));
+      controller.setBackground(true);
+      controller.setBackground(true);
+      await tester.pump(const Duration(seconds: 6));
+      for (final kind in ['approval', 'failed', 'done']) {
+        controller.cattyStatus(event(kind));
+        await tester.pump();
+      }
+      final updates =
+          calls.where((c) => c.method == 'sync').map((c) => c.arguments as Map);
+      expect(updates.first['alertKind'], 'running');
+      expect(
+          updates.where((u) => u['alert'] == true).map((u) => u['alertKind']),
+          ['approval', 'failed', 'done']);
+      expect(calls.where((c) => c.method == 'notify'), isEmpty);
+    }, variant: ios);
+
+    testWidgets('fallback respects privacy and never notifies for progress',
+        (tester) async {
+      final controller = await start(
+        tester,
+        settings: const AppSettings(liveActivityShowCommand: false),
+        onSync: () async => 'notify',
+      );
+      controller.setBackground(true);
+      for (final kind in ['running', 'idle', 'approval', 'done', 'failed']) {
+        controller.cattyStatus(event(kind));
+        await tester.pump();
+      }
+      final notifications = calls
+          .where((c) => c.method == 'notify')
+          .map((c) => c.arguments as Map);
+      expect(
+          notifications.map((n) => n['kind']), ['approval', 'done', 'failed']);
+      expect(
+          notifications
+              .every((n) => n['body'] == '' && n['sessionId'] == 'active'),
+          isTrue);
+      expect(
+          calls
+              .where((c) => c.method == 'sync')
+              .every((c) => c.arguments['alertBody'] == ''),
+          isTrue);
+    }, variant: ios);
+
+    testWidgets('disabled island uses only notifications while in background',
+        (tester) async {
+      final controller = await start(tester,
+          settings: const AppSettings(liveActivityEnabled: false));
+      controller.cattyStatus(event('done'));
+      controller.setBackground(true);
+      controller.cattyStatus(event('done'));
+      await tester.pump();
+      expect(calls.where((c) => c.method == 'notify'), hasLength(1));
+      expect(calls.where((c) => c.method == 'sync'), isEmpty);
+    }, variant: ios);
+
+    testWidgets(
+        'a delayed fallback expires on a newer state or returning to the app',
+        (tester) async {
+      final pending = Completer<Object?>();
+      final controller = await start(tester, onSync: () => pending.future);
+      controller.setBackground(true);
+      controller.cattyStatus(event('approval'));
+      controller.cattyStatus(event('done'));
+      controller.setBackground(false);
+      controller.setBackground(true);
+      pending.complete('notify');
+      await tester.pump();
+      expect(
+          calls.where((c) => c.method == 'clearNotifications'), hasLength(1));
+      expect(calls.where((c) => c.method == 'notify'), isEmpty);
+    }, variant: ios);
+
+    testWidgets('a rejected island update triggers one fallback',
+        (tester) async {
+      final controller = await start(tester,
+          onSync: () async => throw PlatformException(code: 'disabled'));
+      controller.setBackground(true);
+      controller.cattyStatus(event('done'));
+      await tester.pump();
+      expect(calls.where((c) => c.method == 'notify'), hasLength(1));
+    }, variant: ios);
+  });
+
   group('commandFromPromptLine', () {
     test('reads the command after common prompts', () {
       expect(commandFromPromptLine('root@jp:~# ping 45.153.247.231'),

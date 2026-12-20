@@ -66,15 +66,18 @@ class SnippetsScreen extends ConsumerWidget {
                       ),
                       onTap: () {
                         final active =
-                            ref.read(sessionControllerProvider).active;
-                        if (active == null) {
+                            ref.read(sessionControllerProvider).visibleSession;
+                        if (active == null || !active.connected) {
                           ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: LText('请先建立终端会话')),
+                            SnackBar(
+                                content: LText(
+                                    active == null ? '请先建立终端会话' : '目标终端连接已断开')),
                           );
                         } else {
                           ref
                               .read(sessionControllerProvider.notifier)
-                              .send(snippet.command, enter: snippet.autoRun);
+                              .sendToSession(active.id, snippet.command,
+                                  enter: snippet.autoRun);
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
                               content: LText('已发送到 ${active.host.label}'),

@@ -241,6 +241,7 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
   void onLongPressStart(LongPressStartDetails details) {
     _lastLongPressStartDetails = details;
     renderTerminal.selectWord(details.localPosition);
+    terminalView.widget.onLongPressStart?.call(details);
   }
 
   void onLongPressMoveUpdate(LongPressMoveUpdateDetails details) {

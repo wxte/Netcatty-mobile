@@ -9,8 +9,8 @@ import ActivityKit
 
 /// Flutter channel `app.netcatty.mobile/live_activity`:
 ///   sync(payload) – start or update the Dynamic Island / Lock Screen activity;
-///                   with `alert: true` the update expands the island and plays
-///                   a sound (Catty finished or needs approval)
+///                   with `alert: true` either alert via ActivityKit or return
+///                   "notify" for a local notification
 ///   end()         – remove it
 ///   notify(…)     – Catty alert as a notification when the island cannot
 ///                   update
@@ -20,6 +20,16 @@ import ActivityKit
 enum LiveActivityBridge {
   /// The SSH keep-alive audio (AppDelegate.swift).
   static weak var keepAliveAudio: KeepAliveAudioControl?
+  static var pictureInPictureActive = false
+  private static var backgroundSince: Date?
+
+  /// Check just before updating, after any earlier ActivityKit work. The
+  /// short transition window also works without location or active PiP.
+  static var canAlertInIsland: Bool {
+    if pictureInPictureActive || CattyLocationKeeper.shared.isRunning { return true }
+    guard let since = backgroundSince else { return false }
+    return Date().timeIntervalSince(since) <= 3
+  }
 
   static func register(messenger: FlutterBinaryMessenger) -> FlutterMethodChannel {
     let channel = FlutterMethodChannel(
@@ -59,7 +69,7 @@ enum LiveActivityBridge {
         break
       }
       guard #available(iOS 16.2, *) else {
-        result(nil)
+        result(call.method == "sync" ? "notify" : nil)
         return
       }
       switch call.method {
@@ -89,6 +99,7 @@ enum LiveActivityBridge {
       object: nil,
       queue: .main
     ) { _ in
+      backgroundSince = Date()
       channel.invokeMethod("background", arguments: nil)
     }
     center.addObserver(
@@ -96,6 +107,7 @@ enum LiveActivityBridge {
       object: nil,
       queue: .main
     ) { _ in
+      backgroundSince = nil
       channel.invokeMethod("foreground", arguments: nil)
     }
     if #available(iOS 16.2, *) {
@@ -173,8 +185,7 @@ final class NetcattyLiveActivityManager {
     )
   }
 
-  /// Answers nil, or "live" when the app runs for location, so iOS applies
-  /// the update even in the background (see CattyLocationKeeper).
+  /// Choose one alert channel before sending anything to ActivityKit.
   func sync(
     _ state: NetcattyActivityAttributes.ContentState,
     alert: Bool = false,
@@ -186,9 +197,23 @@ final class NetcattyLiveActivityManager {
         state: state,
         staleDate: Date().addingTimeInterval(Self.staleAfter)
       )
+      if alert && UIApplication.shared.applicationState == .active {
+        completion(nil)
+        return
+      }
+      guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+        completion("notify")
+        return
+      }
       if let activity = self.liveActivity() {
-        let live = CattyLocationKeeper.shared.isRunning
         if alert {
+          guard LiveActivityBridge.canAlertInIsland else {
+            // Keep the content current if iOS allows a passive update, but
+            // leave the banner and sound exclusively to the notification.
+            await activity.update(content)
+            completion("notify")
+            return
+          }
           // Expands the Dynamic Island (or lights the Lock Screen) with sound.
           let configuration = AlertConfiguration(
             title: LocalizedStringResource("\(state.alertTitle)"),
@@ -199,21 +224,13 @@ final class NetcattyLiveActivityManager {
         } else {
           await activity.update(content)
         }
-        completion(live ? "live" : nil)
+        completion(nil)
         return
       }
       if alert {
         // Activities cannot be started from the background; Dart falls back
         // to a notification.
-        completion(FlutterError(code: "no_activity", message: nil, details: nil))
-        return
-      }
-      guard ActivityAuthorizationInfo().areActivitiesEnabled else {
-        completion(FlutterError(
-          code: "disabled",
-          message: "Live Activities are turned off for Netcatty",
-          details: nil
-        ))
+        completion("notify")
         return
       }
       do {
@@ -308,8 +325,15 @@ enum CattyNotifications {
         content: content,
         trigger: nil
       )
-      center.add(request) { error in
-        DispatchQueue.main.async { completion(error == nil) }
+      DispatchQueue.main.async {
+        // The app can return while notification permissions are being read.
+        guard UIApplication.shared.applicationState == .background else {
+          completion(false)
+          return
+        }
+        center.add(request) { error in
+          DispatchQueue.main.async { completion(error == nil) }
+        }
       }
     }
   }
@@ -379,6 +403,7 @@ final class CattyLocationKeeper: NSObject, CLLocationManagerDelegate {
   }
 
   private func authorizationChanged() {
+    if isRunning && status != "authorized" { stop(after: 0) }
     guard authorization != .notDetermined else { return }
     let completions = permissionCompletions
     permissionCompletions.removeAll()

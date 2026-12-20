@@ -289,17 +289,19 @@ class AiAgent {
       {'role': 'user', 'content': request},
     ];
     var commands = 0;
-    var limitNoticeSent = false;
+    // Repeated terminal reads and invalid arguments can otherwise keep
+    // requesting new completions forever without using the command budget.
+    var roundsWithoutCommands = 0;
     while (true) {
       cancellation.check();
-      final atLimit = commands >= maxCommands;
-      if (atLimit && !limitNoticeSent) {
-        limitNoticeSent = true;
+      final commandLimit = commands >= maxCommands;
+      final atLimit = commandLimit || roundsWithoutCommands >= maxCommands;
+      if (atLimit) {
         messages.add({
           'role': 'user',
-          'content': 'You have used all $maxCommands commands for this '
-              'request. Do not call any more tools: summarize what you found '
-              'and did, what is unfinished, and the next steps.',
+          'content': 'You have reached the tool limit for this request. '
+              'Do not call any more tools. Summarize what you found and did, '
+              'what is unfinished, and the next steps.',
         });
       }
       final reply = await service.chatCompletion(
@@ -318,11 +320,12 @@ class AiAgent {
       );
       final calls = reply['tool_calls'];
       if (calls is! List || calls.isEmpty || atLimit) {
-        return _finish(AiService.contentText(reply['content']), atLimit);
+        return _finish(AiService.contentText(reply['content']), commandLimit);
       }
       // Echo the assistant turn as received (some providers require their
       // reasoning fields back alongside the tool calls).
       messages.add({...reply, 'role': 'assistant'});
+      final previousCommands = commands;
       for (final call in calls.whereType<Map>()) {
         cancellation.check();
         final function = call['function'];
@@ -360,10 +363,11 @@ class AiAgent {
           'content': result,
         });
       }
+      if (commands == previousCommands) roundsWithoutCommands++;
     }
   }
 
-  AiChatMessage _finish(String content, bool atLimit) {
+  AiChatMessage _finish(String content, bool commandLimit) {
     var text = content.trim();
     String? command;
     if (text.startsWith('{') || text.startsWith('```')) {
@@ -371,9 +375,9 @@ class AiAgent {
       text = parsed.message;
       command = parsed.command;
     }
-    if (text.isEmpty) {
-      text =
-          atLimit ? '已达到本次最多执行 $maxCommands 条命令的上限，请查看上面的步骤结果，或继续提问。' : '已完成。';
+    if (text.isEmpty && (command == null || command.isEmpty)) {
+      if (!commandLimit) throw const FormatException('AI 返回了空回复');
+      text = '已达到本次最多执行 $maxCommands 条命令的上限，请查看上面的步骤结果，或继续提问。';
     }
     return AiChatMessage(
       role: AiChatRole.assistant,

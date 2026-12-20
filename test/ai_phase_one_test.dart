@@ -23,6 +23,24 @@ Future<AiChatMessage> send(AiService service,
         jsonMode: json);
 
 void main() {
+  test('truncated JSON does not expose a suggested command', () async {
+    final service = AiService(
+        client: MockClient((_) async => http.Response(
+            jsonEncode({
+              'choices': [
+                {
+                  'finish_reason': 'length',
+                  'message': {
+                    'content':
+                        jsonEncode({'message': 'check', 'command': 'uptime'})
+                  }
+                },
+              ],
+            }),
+            200)));
+    await expectLater(send(service), throwsStateError);
+  });
+
   test('SSE decodes split UTF8, JSON deltas and CRLF events', () async {
     final content = jsonEncode({'message': '你好\n世界', 'command': 'pwd'});
     final wire = '${content.split('').map((c) => 'data: ${jsonEncode({

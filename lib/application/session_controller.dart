@@ -57,6 +57,10 @@ class SessionState {
       ? null
       : sessions[activeIndex.clamp(0, sessions.length - 1)];
 
+  /// A pending tab hides the previous session, even after it fails to connect.
+  ActiveTerminalSession? get visibleSession =>
+      selectedPending == null ? active : null;
+
   PendingTerminalConnection? get selectedPending {
     for (final pending in pendingConnections) {
       if (pending.id == activePendingId) return pending;
@@ -143,6 +147,7 @@ class SessionController extends StateNotifier<SessionState> {
     );
     try {
       final vault = await vaultController.ready();
+      if (!mounted || _cancelledConnectionIds.remove(sessionId)) return;
       final connectionHost = host.data['_ephemeralTerminal'] == true
           ? host
           : vault.hosts.firstWhere(
@@ -159,7 +164,7 @@ class SessionController extends StateNotifier<SessionState> {
         keyboardInteractive: keyboardInteractive,
         requestPassphrase: requestPassphrase,
       );
-      if (_cancelledConnectionIds.remove(sessionId)) {
+      if (!mounted || _cancelledConnectionIds.remove(sessionId)) {
         await session.close();
         return;
       }
@@ -183,6 +188,7 @@ class SessionController extends StateNotifier<SessionState> {
         unawaited(_detectSystem(session, connectionHost));
       }
     } catch (error) {
+      if (!mounted) return;
       if (_cancelledConnectionIds.remove(sessionId) ||
           error is ConnectionCancelledException) {
         state = state.copyWith(
@@ -231,6 +237,11 @@ class SessionController extends StateNotifier<SessionState> {
     );
   }
 
+  int _reconnectIndex(ActiveTerminalSession old) {
+    if (!mounted || old.closedByUser || old.connected) return -1;
+    return state.sessions.indexWhere((session) => identical(session, old));
+  }
+
   Future<void> reconnectDisconnected() async {
     if (_reconnecting ||
         state.pendingConnections.any(
@@ -241,11 +252,10 @@ class SessionController extends StateNotifier<SessionState> {
     _reconnecting = true;
     try {
       for (final old in [...state.sessions]) {
-        if (old.connected || old.closedByUser) continue;
-        final index = state.sessions.indexWhere((value) => value.id == old.id);
-        if (index < 0) continue;
+        if (_reconnectIndex(old) < 0) continue;
         try {
           final vault = await vaultController.ready();
+          if (_reconnectIndex(old) < 0) continue;
           old.terminal.write('\r\n\x1b[33m正在恢复连接…\x1b[0m\r\n');
           final replacement = await service.connect(
             sessionId: old.id,
@@ -257,19 +267,20 @@ class SessionController extends StateNotifier<SessionState> {
             keyboardInteractive: old.keyboardInteractive,
             terminal: old.terminal,
           );
-          final sessions = [...state.sessions];
-          final current = sessions.indexWhere((value) => value.id == old.id);
-          if (current >= 0) sessions[current] = replacement;
-          state = state.copyWith(
-            sessions: sessions,
-            activeIndex: state.activeIndex.clamp(0, sessions.length - 1),
-            error: null,
-          );
+          // Tabs can close or move while the transport is opening.
+          final current = _reconnectIndex(old);
+          if (current < 0) {
+            await replacement.close();
+            continue;
+          }
+          final sessions = [...state.sessions]..[current] = replacement;
+          state = state.copyWith(sessions: sessions, error: null);
           _watchSession(replacement);
           _backgroundReconnectAttempt = 0;
           _nextBackgroundReconnect = null;
           unawaited(_detectSystem(replacement, old.host));
         } catch (error) {
+          if (_reconnectIndex(old) < 0) continue;
           old.terminal.write('\r\n\x1b[31m恢复连接失败：$error\x1b[0m\r\n');
           state = state.copyWith(error: error);
         }
@@ -345,6 +356,7 @@ class SessionController extends StateNotifier<SessionState> {
           _markDisconnected(session);
           session.abort();
         }
+        if (!mounted) return;
       }
       if (!state.sessions.any(
         (session) => !session.connected && !session.closedByUser,
@@ -357,6 +369,7 @@ class SessionController extends StateNotifier<SessionState> {
       final next = _nextBackgroundReconnect;
       if (next != null && now.isBefore(next)) return;
       await reconnectDisconnected();
+      if (!mounted) return;
       if (state.sessions.any(
         (session) => !session.connected && !session.closedByUser,
       )) {
@@ -483,7 +496,6 @@ class SessionController extends StateNotifier<SessionState> {
     final sessions = [...state.sessions];
     final removed = sessions.removeAt(index);
     _lastCommands.remove(removed.id);
-    await removed.close();
     var activeIndex = state.activeIndex;
     if (index < activeIndex) {
       activeIndex--;
@@ -499,11 +511,15 @@ class SessionController extends StateNotifier<SessionState> {
       _backgroundMaintenanceTimer?.cancel();
       _backgroundMaintenanceTimer = null;
     }
+    // Publish the removal before yielding, so concurrent closes and new
+    // connections cannot be overwritten by an old tab list.
+    service.cancelConnection(removed.id);
+    await removed.close();
   }
 
   void send(String text, {bool enter = false}) {
-    final session = state.active;
-    if (session == null) return;
+    final session = state.visibleSession;
+    if (session == null || !session.connected) return;
     sendToSession(session.id, text, enter: enter);
   }
 

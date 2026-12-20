@@ -366,13 +366,7 @@ class AiService {
       final (status, raw) = await _postJson(uri, payload,
           apiKey: apiKey, cancellation: cancellation);
       if (status >= 200 && status < 300) {
-        final decoded = jsonDecode(raw);
-        final choices = decoded is Map ? decoded['choices'] : null;
-        final message = choices is List && choices.isNotEmpty
-            ? (choices.first as Map)['message']
-            : null;
-        if (message is! Map) throw const FormatException('AI 没有返回有效回复');
-        return Map<String, dynamic>.from(message);
+        return _chatMessage(jsonDecode(raw));
       }
       final unsupported = _unsupportedPattern.hasMatch(raw);
       final mentionsTools =
@@ -496,11 +490,18 @@ class AiService {
 
   /// Converts a Responses result into a Chat Completions assistant message.
   static Map<String, dynamic> responsesReply(Object? decoded) {
+    if (decoded is Map) {
+      _checkCompletion(decoded['status']);
+      if (decoded['error'] != null) {
+        throw StateError('AI 没有返回有效回复');
+      }
+    }
     final output = decoded is Map ? decoded['output'] : null;
     if (output is! List) throw const FormatException('AI 没有返回有效回复');
     final text = StringBuffer();
     final calls = <Map<String, dynamic>>[];
     for (final item in output.whereType<Map>()) {
+      _checkCompletion(item['status']);
       switch (item['type']) {
         case 'message':
           final content = item['content'];
@@ -609,7 +610,29 @@ class AiService {
     return '';
   }
 
-  static String _responseContent(Object? body) {
+  // Some compatible providers omit status. Reject explicit failures before
+  // parsing any command, even if its arguments look complete. StateError
+  // also prevents fallback to a second API for an incomplete Responses turn.
+  static void _checkCompletion(Object? status) {
+    final reason = status?.toString().trim().toLowerCase();
+    if (const {
+      'length',
+      'max_tokens',
+      'max_output_tokens',
+      'content_filter',
+      'error',
+      'failed',
+      'incomplete',
+      'cancelled',
+      'canceled',
+      'in_progress',
+      'queued',
+    }.contains(reason)) {
+      throw StateError('AI 回复未完整结束 ($reason)，请重试');
+    }
+  }
+
+  static Map<String, dynamic> _chatMessage(Object? body) {
     if (body is! Map) {
       throw const FormatException('AI 返回格式不正确');
     }
@@ -617,10 +640,20 @@ class AiService {
     if (choices is! List || choices.isEmpty || choices.first is! Map) {
       throw const FormatException('AI 没有返回有效回复');
     }
-    final message = (choices.first as Map)['message'];
+    if (body['error'] != null) {
+      throw StateError('AI 没有返回有效回复');
+    }
+    final choice = choices.first as Map;
+    _checkCompletion(choice['finish_reason']);
+    final message = choice['message'];
     if (message is! Map) {
       throw const FormatException('AI 没有返回有效回复');
     }
+    return Map<String, dynamic>.from(message);
+  }
+
+  static String _responseContent(Object? body) {
+    final message = _chatMessage(body);
     final content = contentText(message['content']);
     if (content.trim().isEmpty) {
       throw const FormatException('AI 返回了空回复');

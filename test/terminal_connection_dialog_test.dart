@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -66,6 +68,52 @@ void main() {
     );
     expect(container.read(sessionControllerProvider).activePendingId, isNull);
   });
+
+  for (final lateSuccess in [true, false]) {
+    test(
+        'closing the last tab during reconnect ignores a late ${lateSuccess ? "success" : "failure"}',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final repository = await VaultRepository.open();
+      final service = _DelayedSshService();
+      ActiveTerminalSession session() => ActiveTerminalSession(
+            id: 'reconnecting',
+            host: _host('host', 'Test'),
+            terminal: Terminal(),
+            verifyHostKey: _acceptHostKey,
+            keyboardInteractive: null,
+          );
+      final old = session()..connected = false;
+      final container = ProviderContainer(overrides: [
+        vaultRepositoryProvider.overrideWithValue(repository),
+        sessionControllerProvider
+            .overrideWith((ref) => _SeededSessionController(
+                  ref.read(vaultControllerProvider.notifier),
+                  ref,
+                  SessionState(sessions: [old]),
+                  service: service,
+                )),
+      ]);
+      addTearDown(container.dispose);
+      final controller = container.read(sessionControllerProvider.notifier);
+      final pending = controller.reconnectDisconnected();
+      await service.started.future;
+      final closing = controller.close(0);
+      expect(container.read(sessionControllerProvider).sessions, isEmpty);
+      expect(service.cancelledIds, [old.id]);
+      final replacement = session();
+      if (lateSuccess) {
+        service.result.complete(replacement);
+      } else {
+        service.result.completeError(const ConnectionCancelledException());
+      }
+      await Future.wait([closing, pending]);
+      final state = container.read(sessionControllerProvider);
+      expect(state.sessions, isEmpty);
+      expect(state.error, isNull);
+      if (lateSuccess) expect(replacement.closedByUser, isTrue);
+    });
+  }
 
   test('commands can target a captured session instead of the active tab',
       () async {
@@ -181,6 +229,101 @@ void main() {
           .map((session) => session.id),
       [first.id, second.id],
     );
+  });
+
+  testWidgets('long press pastes on blank cells and copies next to a selection',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final repository = await VaultRepository.open();
+    ActiveTerminalSession session(String name) => ActiveTerminalSession(
+          id: name,
+          host: _host(name, name),
+          terminal: Terminal(),
+          verifyHostKey: _acceptHostKey,
+          keyboardInteractive: null,
+        );
+    final first = session('First');
+    final second = session('Second');
+    final sent = <String>[];
+    first.terminal.onOutput = sent.add;
+    second.terminal.onOutput = sent.add;
+    first.terminal.write('alpha beta\x1b[?2004h');
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        vaultRepositoryProvider.overrideWithValue(repository),
+        sessionControllerProvider
+            .overrideWith((ref) => _SeededSessionController(
+                  ref.read(vaultControllerProvider.notifier),
+                  ref,
+                  SessionState(sessions: [first, second]),
+                )),
+      ],
+      child: const MaterialApp(home: Scaffold(body: TerminalScreen())),
+    ));
+    await tester.pump();
+
+    final messenger = tester.binding.defaultBinaryMessenger;
+    String? copied;
+    var reads = 0;
+    final delayed = Completer<void>();
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = call.arguments['text'] as String;
+      }
+      if (call.method == 'Clipboard.getData') {
+        reads++;
+        if (reads > 1) await delayed.future;
+        return {'text': 'hello'};
+      }
+      return null;
+    });
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    final view = find.byType(TerminalView);
+    final paste = find.byKey(const ValueKey('paste-terminal-clipboard'));
+    final copy = find.byKey(const ValueKey('copy-terminal-selection'));
+    final blank = tester.getBottomRight(view) - const Offset(18, 18);
+    await tester.longPressAt(blank);
+    await tester.pump();
+    expect(paste, findsOneWidget);
+    expect(copy, findsNothing);
+    expect(tester.getRect(view).contains(tester.getCenter(paste)), isTrue);
+    expect(reads, 0);
+    await tester.tapAt(tester.getCenter(view));
+    await tester.pump();
+    expect(paste, findsNothing);
+    await tester.longPressAt(blank);
+    await tester.pump();
+    first.input.setModifiers({'ctrl'});
+    await tester.tap(paste);
+    await tester.pump();
+    expect(sent, ['\x1b[200~hello\x1b[201~']);
+    expect(first.input.modifiers, isEmpty);
+    expect(paste, findsNothing);
+
+    final render = tester.state<TerminalViewState>(view).renderTerminal;
+    final word = render.localToGlobal(render.getOffset(const CellOffset(2, 0)) +
+        Offset(0, render.cellSize.height / 2));
+    await tester.longPressAt(word);
+    await tester.pump();
+    expect(paste, findsOneWidget);
+    expect(copy, findsOneWidget);
+    expect((tester.getCenter(copy) - word).distance, lessThan(110));
+    await tester.tap(copy);
+    await tester.pump();
+    expect(copied, 'alpha');
+    expect(copy, findsNothing);
+    expect(reads, 1);
+
+    // An iOS permission prompt can resolve after switching tabs.
+    await tester.tap(find.byTooltip('粘贴'));
+    await tester.pump();
+    expect(reads, 2);
+    await tester.tap(find.text('Second'));
+    await tester.pump();
+    delayed.complete();
+    await tester.pump();
+    expect(sent, hasLength(1));
   });
 
   testWidgets(
@@ -573,6 +716,27 @@ class _TrackingSshService extends SshService {
 
   @override
   void cancelConnection(String sessionId) => cancelledIds.add(sessionId);
+}
+
+class _DelayedSshService extends _TrackingSshService {
+  final started = Completer<void>();
+  final result = Completer<ActiveTerminalSession>();
+
+  @override
+  Future<ActiveTerminalSession> connect({
+    required String sessionId,
+    required HostProfile host,
+    required List<HostProfile> hosts,
+    required List<SshKeyProfile> keys,
+    required List<ProxyProfile> proxyProfiles,
+    required HostKeyVerifier verifyHostKey,
+    KeyboardInteractiveHandler? keyboardInteractive,
+    KeyPassphraseHandler? requestPassphrase,
+    Terminal? terminal,
+  }) {
+    started.complete();
+    return result.future;
+  }
 }
 
 class _SeededSettingsController extends SettingsController {

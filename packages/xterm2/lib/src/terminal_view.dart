@@ -109,6 +109,7 @@ class TerminalView extends StatefulWidget {
     this.focusNode,
     this.autofocus = false,
     this.onTapUp,
+    this.onLongPressStart,
     this.onHover,
     this.onExit,
     this.onHyperlinkTap,
@@ -164,6 +165,9 @@ class TerminalView extends StatefulWidget {
 
   /// Callback for when the user taps on the terminal.
   final void Function(TapUpDetails, CellOffset)? onTapUp;
+
+  /// Called after attempting word selection, including presses on blank cells.
+  final GestureLongPressStartCallback? onLongPressStart;
 
   /// Callback for when a mouse pointer hovers over the terminal.
   final void Function(PointerHoverEvent, CellOffset)? onHover;

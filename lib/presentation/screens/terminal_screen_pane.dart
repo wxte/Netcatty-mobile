@@ -241,8 +241,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
   final _focusNode = FocusNode(debugLabel: 'terminal');
   Offset? _dragPointerToAnchor;
   Timer? _pictureInPictureUpdateTimer;
-  Timer? _copyHoldTimer;
-  Offset? _copyHoldOrigin;
+  Offset? _pasteAnchor;
   bool _copySnapshotOpen = false;
   late bool _alternateScreen;
 
@@ -276,6 +275,12 @@ class _TerminalPaneState extends State<_TerminalPane> {
       oldWidget.session.terminal.removeListener(_onTerminalChanged);
       widget.session.terminal.addListener(_onTerminalChanged);
     }
+    if (oldWidget.session != widget.session ||
+        (!oldWidget.pictureInPicture && widget.pictureInPicture)) {
+      _pasteAnchor = null;
+      _alternateScreen = widget.session.terminal.isUsingAltBuffer;
+      _controller.clearSelection();
+    }
     if (!oldWidget.pictureInPicture && widget.pictureInPicture) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _sendPipUpdate());
     } else if (oldWidget.pictureInPicture && !widget.pictureInPicture) {
@@ -289,7 +294,6 @@ class _TerminalPaneState extends State<_TerminalPane> {
     widget.session.terminal.removeListener(_onTerminalChanged);
     widget.keyboard?.detach(this);
     _pictureInPictureUpdateTimer?.cancel();
-    _copyHoldTimer?.cancel();
     _controller.dispose();
     _scrollController.dispose();
     _focusNode
@@ -323,7 +327,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
   void _onTerminalChanged() {
     final alternate = widget.session.terminal.isUsingAltBuffer;
     if (alternate != _alternateScreen) {
-      _copyHoldTimer?.cancel();
+      _pasteAnchor = null;
       setState(() => _alternateScreen = alternate);
     }
     if (_controller.selection != null &&
@@ -397,54 +401,74 @@ class _TerminalPaneState extends State<_TerminalPane> {
         animation: Listenable.merge([_controller, _scrollController]),
         child: _terminalContent(terminalTheme),
         builder: (context, terminalContent) {
-          final selection = _controller
-              .selectionFor(widget.session.terminal.buffer)
-              ?.normalized;
+          final selection = _alternateScreen || widget.pictureInPicture
+              ? null
+              : _controller
+                  .selectionFor(widget.session.terminal.buffer)
+                  ?.normalized;
           final startHandle = selection == null
               ? null
               : _selectionHandlePosition(selection.begin);
           final endHandle = selection == null
               ? null
               : _selectionHandlePosition(selection.end);
-          return Stack(
-            key: _terminalStackKey,
-            fit: StackFit.expand,
-            clipBehavior: Clip.none,
-            children: [
-              terminalContent!,
-              if (!widget.pictureInPicture && startHandle != null)
-                _TerminalSelectionHandle(
-                  key: const ValueKey('terminal-selection-handle-start'),
-                  anchor: startHandle,
-                  color: scheme.primary,
-                  onPanStart: (details) => _startHandleDrag(true, details),
-                  onPanUpdate: (details) => _updateHandleDrag(true, details),
-                  onPanEnd: _endHandleDrag,
-                ),
-              if (!widget.pictureInPicture && endHandle != null)
-                _TerminalSelectionHandle(
-                  key: const ValueKey('terminal-selection-handle-end'),
-                  anchor: endHandle,
-                  color: scheme.primary,
-                  onPanStart: (details) => _startHandleDrag(false, details),
-                  onPanUpdate: (details) => _updateHandleDrag(false, details),
-                  onPanEnd: _endHandleDrag,
-                ),
-              if (!widget.pictureInPicture &&
-                  (selection != null || _alternateScreen))
-                Positioned(
-                  top: 10,
-                  right: 10,
-                  child: FilledButton.tonalIcon(
-                    key: const ValueKey('copy-terminal-selection'),
-                    onPressed: _alternateScreen
-                        ? () => _showCopySnapshot()
-                        : _copySelection,
-                    icon: const Icon(Icons.copy_outlined, size: 18),
-                    label: const LText('复制'),
+          final menuAnchor =
+              selection == null ? _pasteAnchor : startHandle ?? endHandle;
+          return TapRegion(
+            onTapOutside: menuAnchor == null ? null : (_) => _dismissMenu(),
+            child: Stack(
+              key: _terminalStackKey,
+              fit: StackFit.expand,
+              clipBehavior: Clip.none,
+              children: [
+                terminalContent!,
+                if (startHandle != null)
+                  _TerminalSelectionHandle(
+                    key: const ValueKey('terminal-selection-handle-start'),
+                    anchor: startHandle,
+                    color: scheme.primary,
+                    onPanStart: (details) => _startHandleDrag(true, details),
+                    onPanUpdate: (details) => _updateHandleDrag(true, details),
+                    onPanEnd: _endHandleDrag,
                   ),
-                ),
-            ],
+                if (endHandle != null)
+                  _TerminalSelectionHandle(
+                    key: const ValueKey('terminal-selection-handle-end'),
+                    anchor: endHandle,
+                    color: scheme.primary,
+                    onPanStart: (details) => _startHandleDrag(false, details),
+                    onPanUpdate: (details) => _updateHandleDrag(false, details),
+                    onPanEnd: _endHandleDrag,
+                  ),
+                if (!widget.pictureInPicture && _alternateScreen)
+                  Positioned(
+                    top: 10,
+                    right: 10,
+                    child: TextButton.icon(
+                      key: const ValueKey('copy-terminal-selection'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: scheme.onSurface,
+                        backgroundColor: scheme.surfaceContainerHigh,
+                      ),
+                      onPressed: _showCopySnapshot,
+                      icon: const Icon(Icons.copy_outlined, size: 18),
+                      label: const LText('复制'),
+                    ),
+                  ),
+                if (menuAnchor != null &&
+                    !widget.pictureInPicture &&
+                    !_alternateScreen)
+                  _TerminalEditMenu(
+                    start: menuAnchor,
+                    end: endHandle ?? menuAnchor,
+                    cellHeight: _terminalViewKey
+                            .currentState?.renderTerminal.cellSize.height ??
+                        widget.fontSize,
+                    onCopy: selection == null ? null : _copySelection,
+                    onPaste: _paste,
+                  ),
+              ],
+            ),
           );
         },
       ),
@@ -453,6 +477,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
 
   Widget _terminalContent(TerminalTheme theme) => Listener(
         onPointerDown: (event) {
+          if (_pasteAnchor != null) setState(() => _pasteAnchor = null);
           _gateKeyboardForTap();
           final mouse = event.kind == PointerDeviceKind.mouse;
           // Switching input devices changes policy; repeated finger gestures do not.
@@ -463,25 +488,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
               if (mouse) PointerInput.tap,
             }));
           }
-          _copyHoldTimer?.cancel();
-          if (_alternateScreen &&
-              !widget.pictureInPicture &&
-              event.kind == PointerDeviceKind.touch) {
-            _copyHoldOrigin = event.position;
-            // Extract text only after the hold is recognized, never on a swipe.
-            _copyHoldTimer =
-                Timer(const Duration(milliseconds: 550), _showCopySnapshot);
-          }
         },
-        onPointerMove: (event) {
-          if (_copyHoldOrigin != null &&
-              (event.position - _copyHoldOrigin!).distance > kTouchSlop) {
-            _copyHoldTimer?.cancel();
-            _copyHoldOrigin = null;
-          }
-        },
-        onPointerUp: (_) => _copyHoldTimer?.cancel(),
-        onPointerCancel: (_) => _copyHoldTimer?.cancel(),
         child: RepaintBoundary(
           child: _SettledHeight(
             child: TerminalView(
@@ -489,6 +496,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
               simulateScroll: false,
               key: _terminalViewKey,
               controller: _controller,
+              onLongPressStart: _onLongPress,
               scrollController: _scrollController,
               theme: theme,
               backgroundOpacity: widget.transparentBackground ? 0 : 1,
@@ -512,18 +520,49 @@ class _TerminalPaneState extends State<_TerminalPane> {
         ),
       );
 
+  void _onLongPress(LongPressStartDetails details) {
+    if (widget.pictureInPicture) return;
+    if (_alternateScreen) {
+      unawaited(_showCopySnapshot());
+      return;
+    }
+    // xterm has already selected the word. Empty cells have no selection.
+    if (_controller.selectionFor(widget.session.terminal.buffer) != null) {
+      return;
+    }
+    final box = _terminalStackKey.currentContext?.findRenderObject();
+    if (box is RenderBox) {
+      setState(() => _pasteAnchor = box.globalToLocal(details.globalPosition));
+    }
+  }
+
+  void _dismissMenu() {
+    if (_pasteAnchor != null) setState(() => _pasteAnchor = null);
+    _controller.clearSelection();
+  }
+
+  void _paste() {
+    final target = widget.session;
+    _dismissMenu();
+    unawaited(_pasteIntoTerminal(
+        context, target, () => identical(widget.session, target)));
+  }
+
   Future<void> _showCopySnapshot() async {
     if (!mounted || _copySnapshotOpen) return;
-    _copyHoldTimer?.cancel();
     _copySnapshotOpen = true;
-    final text = widget.session.terminal.buffer.getText();
+    final target = widget.session;
+    final text = target.terminal.buffer.getText();
     try {
-      await showModalBottomSheet<void>(
+      final paste = await showModalBottomSheet<bool>(
         context: context,
         isScrollControlled: true,
         useSafeArea: true,
         builder: (_) => _TerminalCopySheet(text: text),
       );
+      if (paste == true && mounted && identical(target, widget.session)) {
+        _paste();
+      }
     } finally {
       _copySnapshotOpen = false;
     }
@@ -618,14 +657,99 @@ class _TerminalPaneState extends State<_TerminalPane> {
     final text = widget.session.terminal.buffer.getText(selection);
     if (text.isEmpty) return;
     await Clipboard.setData(ClipboardData(text: text));
-    _controller.clearSelection();
     if (!mounted) return;
+    _dismissMenu();
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
         content: LText('已复制终端文本'),
         duration: Duration(seconds: 1),
       ),
     );
+  }
+}
+
+/// Clipboard access may prompt on iOS. Never send a delayed result into a
+/// different tab, split pane or reconnected session.
+Future<void> _pasteIntoTerminal(BuildContext context,
+    ActiveTerminalSession target, bool Function() isCurrent) async {
+  String? text;
+  try {
+    text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+  } on PlatformException {
+    // Clipboard access can be denied by the system.
+  }
+  if (!context.mounted || !isCurrent()) return;
+  if (!target.connected ||
+      target.closedByUser ||
+      text == null ||
+      text.isEmpty) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: LText(!target.connected || target.closedByUser
+          ? '目标终端连接已断开'
+          : '剪贴板中没有可粘贴的文本'),
+    ));
+    return;
+  }
+  target.input.clearModifiers();
+  target.terminal.paste(text.replaceAll('\r\n', '\n'));
+}
+
+class _TerminalEditMenu extends StatelessWidget {
+  const _TerminalEditMenu({
+    required this.start,
+    required this.end,
+    required this.cellHeight,
+    required this.onCopy,
+    required this.onPaste,
+  });
+
+  final Offset start;
+  final Offset end;
+  final double cellHeight;
+  final VoidCallback? onCopy;
+  final VoidCallback onPaste;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final x = (start.dx + end.dx) / 2;
+    return CustomSingleChildLayout(
+      delegate: _EditMenuLayout(
+        anchorAbove: Offset(x, start.dy - cellHeight - 8),
+        anchorBelow: Offset(x, end.dy + (onCopy == null ? 18 : 32)),
+      ),
+      child: Material(
+        color: scheme.surfaceContainerHigh,
+        elevation: 4,
+        shape: StadiumBorder(side: BorderSide(color: scheme.outlineVariant)),
+        clipBehavior: Clip.antiAlias,
+        child: Wrap(children: [
+          if (onCopy != null)
+            TextButton(
+              key: const ValueKey('copy-terminal-selection'),
+              onPressed: onCopy,
+              child: const LText('复制'),
+            ),
+          TextButton(
+            key: const ValueKey('paste-terminal-clipboard'),
+            onPressed: onPaste,
+            child: const LText('粘贴'),
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
+class _EditMenuLayout extends TextSelectionToolbarLayoutDelegate {
+  _EditMenuLayout({required super.anchorAbove, required super.anchorBelow});
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) {
+    final position = super.getPositionForChild(size, childSize);
+    // A selection may span the entire pane, especially with the keyboard up.
+    return Offset(
+        position.dx, position.dy.clamp(0.0, size.height - childSize.height));
   }
 }
 
@@ -651,6 +775,11 @@ class _TerminalCopySheetState extends State<_TerminalCopySheet> {
           Row(children: [
             const SizedBox(width: 16),
             const Expanded(child: LText('选择并复制')),
+            TextButton(
+              key: const ValueKey('paste-terminal-snapshot'),
+              onPressed: () => Navigator.pop(context, true),
+              child: const LText('粘贴'),
+            ),
             ValueListenableBuilder<TextEditingValue>(
               valueListenable: _text,
               builder: (_, value, child) => TextButton(

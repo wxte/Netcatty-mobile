@@ -21,6 +21,7 @@ Widget _toolbar({
             customKeys: const [],
             inputController: TerminalInputController(),
             onSend: (value, {bool enter = false}) => onSend?.call(value),
+            onPaste: _ignore,
             onAi: _ignore,
             onPortForward: null,
             onSystemManagement: null,

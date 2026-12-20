@@ -12,6 +12,10 @@ as deletes plus inserted text. The field is reset only when deleting runs past
 the start or after a line is submitted; resetting it elsewhere desynchronises
 keyboards that keep their own copy of the text.
 
+The optional `TerminalView.onLongPressStart` callback in
+`lib/src/ui/gesture/gesture_handler.dart` lets the app show clipboard actions
+after word selection, even if the pressed cell was empty.
+
 To upgrade: copy the new release's `lib/`, `LICENSE` and `pubspec.yaml` here and
 re-apply the change in `lib/src/ui/custom_text_edit.dart` and
-`lib/src/terminal_view.dart`.
+`lib/src/terminal_view.dart`, and the long-press callback above.

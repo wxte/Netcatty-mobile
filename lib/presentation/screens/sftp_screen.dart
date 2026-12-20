@@ -173,6 +173,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                           key: _leftKey,
                           label: _dualPane ? '左侧' : '当前',
                           service: left,
+                          otherService: _dualPane ? right : null,
                           sources: sources,
                           clipboard: _clipboard,
                           sharedTransferBusy: _transfer != null,
@@ -202,6 +203,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                             key: _rightKey,
                             label: '右侧',
                             service: right,
+                            otherService: left,
                             sources: sources,
                             clipboard: _clipboard,
                             sharedTransferBusy: _transfer != null,
@@ -315,6 +317,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     final source = sourceKey.currentState;
     final target = targetKey.currentState;
     if (source == null || target == null || _transfer != null) return;
+    if (!source._entries.contains(entry)) return;
     await _paste(
         FileSelection(source.service, [entry]), target.service, target.path,
         resumePhoneCopy: true);
@@ -324,6 +327,21 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       FileSelection selection, FileTransferService target, String path,
       {bool resumePhoneCopy = false}) async {
     if (_transfer != null) return;
+    bool validEndpoints() {
+      if (!mounted) return false;
+      final sessions = ref.read(sessionControllerProvider).sessions;
+      for (final endpoint in [selection.source, target]) {
+        if (endpoint is SftpService &&
+            (!endpoint.session.connected ||
+                !sessions.contains(endpoint.session))) {
+          _message(_locationChanged);
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if (!validEndpoints()) return;
     if (selection.move) {
       final confirmed = await showDialog<bool>(
           context: context,
@@ -342,7 +360,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                         onPressed: () => Navigator.pop(context, true),
                         child: const LText('移动'))
                   ]));
-      if (confirmed != true || !mounted) return;
+      if (confirmed != true || !validEndpoints()) return;
     }
     if (_transfer != null) return;
     final token = TransferCancellationToken();
@@ -361,7 +379,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       tracker.setStatus('正在检查服务器传输条件…');
       final plan = await prepareTransferRoute(selection, target, token,
           targetDirectory: path);
-      if (!mounted) return;
+      if (!mounted || !validEndpoints()) return;
       if (plan.relayReason != null) {
         final accepted = await showDialog<bool>(
             context: context,
@@ -388,7 +406,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                         child: const LText('使用手机中转')),
                   ],
                 ));
-        if (accepted != true || !mounted) return;
+        if (accepted != true || !validEndpoints()) return;
       }
       token.throwIfCancelled();
       if (plan.route == TransferRoute.phoneRelay) {

@@ -1,8 +1,10 @@
 const englishTranslations = <String, String>{
-  '切到后台后，Catty 回答完成、出错或等你确认命令时提醒你：开启下面的定位时在灵动岛提醒，否则发系统通知':
-      'While the app is in the background, Catty tells you when it replies, fails or needs approval: in the Dynamic Island with the location option below, otherwise with a notification',
-  'iOS 只允许用定位运行的 App 在后台更新灵动岛。开启后仅在 Catty 处理期间使用低精度定位，状态栏会显示定位图标；不记录、不上传位置':
-      'iOS only lets apps running for location update the Dynamic Island in the background. When on, low-accuracy location is used only while Catty works, and the status bar shows the location icon. Locations are never stored or uploaded',
+  '文件来源或目录已变化，请重新选择': 'The file source or folder changed. Select it again.',
+  '剪贴板中没有可粘贴的文本': 'No text available to paste',
+  '切到后台后，Catty 回答完成、出错或等你确认命令时优先通过灵动岛提醒。灵动岛无法更新时，改发系统通知。':
+      'In the background, Catty uses the Dynamic Island for replies, errors and approval requests. If it can’t update, you’ll get a notification instead.',
+  '开启后，Catty 处理期间使用低精度定位，帮助灵动岛在后台更新。状态栏会显示定位图标，位置不会被记录或上传。':
+      'Use low-accuracy location while Catty works to help the Dynamic Island update in the background. A location icon appears in the status bar. Locations are never stored or uploaded.',
   'Catty 处理时用定位保持后台': 'Keep running with location while Catty works',
   '没有定位权限：请在系统设置 → Netcatty → 位置里选择「使用 App 期间」':
       'No location permission: in Settings → Netcatty → Location, choose "While Using the App"',

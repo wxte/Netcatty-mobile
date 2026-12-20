@@ -1,5 +1,7 @@
 part of 'sftp_screen.dart';
 
+const _locationChanged = '文件来源或目录已变化，请重新选择';
+
 class _SftpPane extends StatefulWidget {
   const _SftpPane({
     super.key,
@@ -12,11 +14,13 @@ class _SftpPane extends StatefulWidget {
     required this.sharedTransferBusy,
     required this.onPaste,
     this.onCopyToOther,
+    this.otherService,
     this.onOpenInTerminal,
   });
 
   final String label;
   final FileTransferService service;
+  final FileTransferService? otherService;
   final List<FileTransferService> sources;
   final ValueChanged<String> onSourceChanged;
   final VoidCallback onPhoneMountChanged;
@@ -49,6 +53,27 @@ class _SftpPaneState extends State<_SftpPane> {
 
   FileTransferService get service => widget.service;
 
+  // A different SSH session or remounted phone folder may have the same
+  // path. Invalidate dialogs and file pickers that still refer to the old one.
+  int _locationVersion = 0;
+
+  bool _stillHere(int version) {
+    if (!mounted) return false;
+    final source = service;
+    if (_locationVersion == version &&
+        (source is! SftpService || source.session.connected)) {
+      return true;
+    }
+    _message(_locationChanged);
+    return false;
+  }
+
+  @override
+  void dispose() {
+    _transferCancellation?.cancel();
+    super.dispose();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -59,6 +84,7 @@ class _SftpPaneState extends State<_SftpPane> {
   void didUpdateWidget(covariant _SftpPane oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.service, widget.service)) {
+      _locationVersion++;
       _selected.clear();
       _selecting = false;
       path = widget.service.rootPath;
@@ -381,6 +407,8 @@ class _SftpPaneState extends State<_SftpPane> {
                 ? _open(entry.path)
                 : _edit(entry),
         trailing: PopupMenuButton<String>(
+          // An open popup must not dispatch to a different file or other pane.
+          key: ValueKey((entry, widget.otherService)),
           tooltip: localized('文件操作'),
           padding: EdgeInsets.zero,
           onSelected: (value) => _entryAction(value, entry),
@@ -493,6 +521,9 @@ class _SftpPaneState extends State<_SftpPane> {
   void resetAfterPhoneMount() {
     if (!service.isLocal) return;
     setState(() {
+      _locationVersion++;
+      _selected.clear();
+      _selecting = false;
       path = service.rootPath;
       _entries = const [];
       _error = null;
@@ -508,10 +539,8 @@ class _SftpPaneState extends State<_SftpPane> {
         : null;
     if (mountable == null || mountable.activeOperations > 0) return;
     try {
-      if (!await mountable.mount()) return;
+      if (!await mountable.mount() || !mounted) return;
       widget.clipboard.value = null;
-      _selected.clear();
-      _selecting = false;
       widget.onPhoneMountChanged();
       _message('已挂载手机目录：${mountable.mountedDirectoryName ?? '已选目录'}');
     } catch (error) {
@@ -521,6 +550,7 @@ class _SftpPaneState extends State<_SftpPane> {
 
   void _open(String value) {
     setState(() {
+      _locationVersion++;
       _selected.clear();
       _selecting = false;
       path = value;
@@ -533,6 +563,7 @@ class _SftpPaneState extends State<_SftpPane> {
   Future<void> openRemoteFileLocation(String filePath) async {
     if (service.isLocal) return;
     setState(() {
+      _locationVersion++;
       _selected.clear();
       _selecting = false;
       path = service.parentPath(filePath);
@@ -547,17 +578,23 @@ class _SftpPaneState extends State<_SftpPane> {
 
   Future<void> _edit(RemoteEntry entry) async {
     if (entry.size > 1024 * 1024) return _share(entry);
+    final version = _locationVersion;
     try {
       final source = service;
       final content = await source.readText(entry.path);
-      if (!mounted) return;
+      if (!mounted || !_stillHere(version)) return;
       await showDialog<void>(
         context: context,
         builder: (context) => Dialog.fullscreen(
           child: SftpEditor(
               name: entry.name,
               content: content,
-              onSave: (value) => source.writeText(entry.path, value)),
+              onSave: (value) async {
+                if (!mounted || version != _locationVersion) {
+                  throw StateError(localized(_locationChanged));
+                }
+                await source.writeText(entry.path, value);
+              }),
         ),
       );
       await refresh();
@@ -568,8 +605,11 @@ class _SftpPaneState extends State<_SftpPane> {
 
   Future<void> _importFile() async {
     if (_transfer != null) return;
+    final version = _locationVersion;
+    final target = service;
+    final directory = path;
     final result = await FilePicker.platform.pickFiles(withReadStream: true);
-    if (result == null) return;
+    if (result == null || !_stillHere(version) || _transfer != null) return;
     final file = result.files.single;
     Stream<Uint8List>? stream;
     if (file.readStream != null) {
@@ -581,13 +621,14 @@ class _SftpPaneState extends State<_SftpPane> {
     }
     if (stream == null) return;
     final tracker = _beginTransfer(
-      '${service.isLocal ? '导入' : '上传'} ${file.name}',
+      '${target.isLocal ? '导入' : '上传'} ${file.name}',
       file.size,
     );
+    target.activeOperations++;
     try {
       await writeStreamAtomically(
-        service,
-        service.joinPath(path, file.name),
+        target,
+        target.joinPath(directory, file.name),
         stream,
         totalBytes: file.size,
         onProgress: tracker.update,
@@ -595,24 +636,28 @@ class _SftpPaneState extends State<_SftpPane> {
       );
       tracker.finish();
       await refresh();
-      _message(service.isLocal ? '已导入到挂载目录' : '上传完成');
+      _message(target.isLocal ? '已导入到挂载目录' : '上传完成');
     } on TransferCancelledException {
       _message('传输已取消，可再次上传以继续');
     } catch (error) {
       _message('$error');
     } finally {
+      target.activeOperations--;
       _endTransfer();
     }
   }
 
   Future<void> _share(RemoteEntry entry) async {
     if (_transfer != null) return;
+    final version = _locationVersion;
+    final source = service;
     try {
       late final File file;
       if (service is LocalFileTransferService) {
         file = File(entry.path);
       } else {
         final directory = await getTemporaryDirectory();
+        if (!_stillHere(version) || _transfer != null) return;
         file = File(
           '${directory.path}/${DateTime.now().millisecondsSinceEpoch}-${entry.name}',
         );
@@ -621,7 +666,7 @@ class _SftpPaneState extends State<_SftpPane> {
         try {
           await sink.addStream(
             cancelOnDemand(
-              service.readStream(entry.path, onProgress: tracker.update),
+              source.readStream(entry.path, onProgress: tracker.update),
               _transferCancellation,
             ),
           );
@@ -642,10 +687,13 @@ class _SftpPaneState extends State<_SftpPane> {
   }
 
   Future<void> _mkdir() async {
+    final version = _locationVersion;
+    final source = service;
+    final directory = path;
     final name = await _ask('新建目录', '目录名');
-    if (name == null || name.isEmpty) return;
+    if (name == null || name.isEmpty || !_stillHere(version)) return;
     try {
-      await service.mkdir(service.joinPath(path, name));
+      await source.mkdir(source.joinPath(directory, name));
       await refresh();
     } catch (error) {
       _message('$error');
@@ -653,12 +701,14 @@ class _SftpPaneState extends State<_SftpPane> {
   }
 
   Future<void> _entryAction(String action, RemoteEntry entry) async {
+    final version = _locationVersion;
+    final source = service;
+    final directory = path;
     if (action == 'select') {
       _toggleEntry(entry);
       return;
     }
     if (action == 'extract') {
-      final source = service;
       if (source.isLocal || !source.supportsArchiveExtraction || _extracting) {
         return;
       }
@@ -667,7 +717,9 @@ class _SftpPaneState extends State<_SftpPane> {
           '新建解压目录的绝对路径（须不存在）',
           source.joinPath(source.parentPath(entry.path),
               RemoteArchive.directoryName(entry.name)));
-      if (destination == null || destination.isEmpty || !mounted) return;
+      if (destination == null || destination.isEmpty || !_stillHere(version)) {
+        return;
+      }
       setState(() {
         _extracting = true;
         _archiveStatus = '正在服务器上解压…';
@@ -698,20 +750,21 @@ class _SftpPaneState extends State<_SftpPane> {
     try {
       if (action == 'permissions') {
         final mode = await _askPermissions(entry);
-        if (mode == null) return;
-        await service.setPermissions(entry.path, mode);
+        if (mode == null || !_stillHere(version)) return;
+        await source.setPermissions(entry.path, mode);
         _message('权限已修改为 ${formatUnixPermissions(mode)}');
       } else if (action == 'rename') {
         final name = await _ask('重命名', '新名称', entry.name);
         if (name != null && name.isNotEmpty && name != entry.name) {
-          await service.rename(entry.path, service.joinPath(path, name));
+          if (!_stillHere(version)) return;
+          await source.rename(entry.path, source.joinPath(directory, name));
         }
       } else if (action == 'delete') {
         final ok = await showDialog<bool>(
           context: context,
           builder: (context) => AlertDialog(
             title: LText('删除 ${entry.name}？'),
-            content: LText(service.isLocal
+            content: LText(source.isLocal
                 ? '文件将从当前挂载的手机目录删除，无法撤销。'
                 : '此操作会直接修改远程服务器，无法撤销。'),
             actions: [
@@ -726,7 +779,8 @@ class _SftpPaneState extends State<_SftpPane> {
             ],
           ),
         );
-        if (ok == true) await service.delete(entry);
+        if (ok != true || !_stillHere(version)) return;
+        await source.delete(entry);
       }
       await refresh();
     } catch (error) {
@@ -748,6 +802,7 @@ class _SftpPaneState extends State<_SftpPane> {
   }
 
   Future<void> _compressSelection() async {
+    final version = _locationVersion;
     final source = service;
     final entries = _selection;
     final directory = path;
@@ -755,7 +810,7 @@ class _SftpPaneState extends State<_SftpPane> {
         '压缩',
         source.isLocal ? '压缩文件名（.zip）' : '压缩文件名（.tar.gz 或 .zip）',
         source.isLocal ? 'archive.zip' : 'archive.tar.gz');
-    if (name == null || name.isEmpty || !mounted) return;
+    if (name == null || name.isEmpty || !_stillHere(version)) return;
     if (name.contains('/') || name.contains('\\') || name.contains('\u0000')) {
       _message('文件名不能包含路径分隔符');
       return;
@@ -782,6 +837,7 @@ class _SftpPaneState extends State<_SftpPane> {
   }
 
   Future<void> _deleteSelection() async {
+    final version = _locationVersion;
     final source = service;
     final entries = _selection;
     final confirmed = await showDialog<bool>(
@@ -797,7 +853,7 @@ class _SftpPaneState extends State<_SftpPane> {
                       onPressed: () => Navigator.pop(context, true),
                       child: const LText('删除'))
                 ]));
-    if (confirmed != true) return;
+    if (confirmed != true || !_stillHere(version)) return;
     source.activeOperations++;
     try {
       for (final entry in entries) {

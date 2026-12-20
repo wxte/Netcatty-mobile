@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:netcatty_mobile/presentation/localization/localized_widgets.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../application/settings_controller.dart';
@@ -16,6 +15,7 @@ class TerminalSpecialKeys extends ConsumerStatefulWidget {
     required this.order,
     required this.customKeys,
     required this.onSend,
+    required this.onPaste,
     required this.inputController,
     required this.onAi,
     required this.onPortForward,
@@ -34,6 +34,7 @@ class TerminalSpecialKeys extends ConsumerStatefulWidget {
   final List<String> order;
   final List<TerminalCustomKey> customKeys;
   final void Function(String, {bool enter}) onSend;
+  final VoidCallback onPaste;
   final TerminalInputController inputController;
   final VoidCallback onAi;
   final VoidCallback? onPortForward;
@@ -333,7 +334,7 @@ class _TerminalSpecialKeysState extends ConsumerState<TerminalSpecialKeys> {
     if (clearTapSuppression) _suppressNextTap = false;
   }
 
-  Future<void> _press(_QuickKey key) async {
+  void _press(_QuickKey key) {
     if (key.type == _QuickKeyType.modifier) {
       final next = {...widget.inputController.modifiers};
       if (!next.add(key.modifierId!)) next.remove(key.modifierId);
@@ -341,10 +342,7 @@ class _TerminalSpecialKeysState extends ConsumerState<TerminalSpecialKeys> {
       return;
     }
     if (key.type == _QuickKeyType.paste) {
-      widget.inputController.clearModifiers();
-      final data = await Clipboard.getData(Clipboard.kTextPlain);
-      final text = data?.text;
-      if (text?.isNotEmpty == true) widget.onSend(text!);
+      widget.onPaste();
       return;
     }
     final value = decodeTerminalKeyEscapes(key.value ?? '');

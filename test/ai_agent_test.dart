@@ -182,6 +182,77 @@ void main() {
   });
 
   group('AiAgent', () {
+    test('bounds terminal reads and invalid calls independently of commands',
+        () async {
+      final requests = <Map<String, dynamic>>[];
+      final runner = FakeRunner();
+      final agent = agentFor([
+        completion({
+          'tool_calls': [toolCall('t', 'read_terminal', {})]
+        }),
+        completion({
+          'tool_calls': [toolCall('c', 'run_command', {})]
+        }),
+        completion({
+          'content': '总结',
+          'tool_calls': [
+            toolCall('x', 'run_command', {'command': 'uptime'})
+          ]
+        }),
+      ], requests, runner: runner, maxCommands: 2);
+      expect((await runAgent(agent)).content, '总结');
+      expect(requests.last['tool_choice'], 'none');
+      expect(runner.commands, isEmpty);
+    });
+
+    test('empty agent reply is not a successful completion', () async {
+      final agent = agentFor([
+        completion({'content': null})
+      ], []);
+      await expectLater(runAgent(agent), throwsFormatException);
+    });
+
+    test('a truncated call is never run even when arguments are valid',
+        () async {
+      final runner = FakeRunner();
+      final agent = agentFor([
+        http.Response(
+            jsonEncode({
+              'choices': [
+                {
+                  'finish_reason': 'length',
+                  'message': {
+                    'tool_calls': [
+                      toolCall('c', 'run_command', {'command': 'uptime'})
+                    ]
+                  }
+                }
+              ]
+            }),
+            200),
+      ], [], runner: runner);
+      await expectLater(runAgent(agent), throwsStateError);
+      expect(runner.commands, isEmpty);
+    });
+
+    test('rejects incomplete Responses turns and individual calls', () {
+      for (final incompleteTurn in [true, false]) {
+        expect(
+            () => AiService.responsesReply({
+                  'status': incompleteTurn ? 'incomplete' : 'completed',
+                  'output': [
+                    {
+                      'type': 'function_call',
+                      'status': incompleteTurn ? 'completed' : 'incomplete',
+                      'name': 'run_command',
+                      'arguments': jsonEncode({'command': 'uptime'})
+                    },
+                  ],
+                }),
+            throwsStateError);
+      }
+    });
+
     test('runs a read-only command on its own and answers from the output',
         () async {
       final requests = <Map<String, dynamic>>[];

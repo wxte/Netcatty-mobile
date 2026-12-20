@@ -111,6 +111,7 @@ import UIKit
     }
     let controller = TerminalPictureInPictureController { [weak self] active in
       guard let self else { return }
+      LiveActivityBridge.pictureInPictureActive = active
       self.pictureInPictureChannel?.invokeMethod(
         "stateChanged",
         arguments: ["active": active]

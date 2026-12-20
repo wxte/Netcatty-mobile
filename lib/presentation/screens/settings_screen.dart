@@ -694,7 +694,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       contentPadding: EdgeInsets.zero,
                       title: const LText('Catty 后台提醒'),
                       subtitle: const LText(
-                        '切到后台后，Catty 回答完成、出错或等你确认命令时提醒你：开启下面的定位时在灵动岛提醒，否则发系统通知',
+                        '切到后台后，Catty 回答完成、出错或等你确认命令时优先通过灵动岛提醒。灵动岛无法更新时，改发系统通知。',
                       ),
                       value: ref
                           .watch(settingsControllerProvider)
@@ -706,7 +706,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       contentPadding: EdgeInsets.zero,
                       title: const LText('Catty 处理时用定位保持后台'),
                       subtitle: const LText(
-                        'iOS 只允许用定位运行的 App 在后台更新灵动岛。开启后仅在 Catty 处理期间使用低精度定位，状态栏会显示定位图标；不记录、不上传位置',
+                        '开启后，Catty 处理期间使用低精度定位，帮助灵动岛在后台更新。状态栏会显示定位图标，位置不会被记录或上传。',
                       ),
                       value: ref
                           .watch(settingsControllerProvider)

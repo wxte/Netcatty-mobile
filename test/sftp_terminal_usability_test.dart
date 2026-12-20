@@ -7,6 +7,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:netcatty_mobile/application/settings_controller.dart';
+import 'package:netcatty_mobile/application/session_controller.dart';
+import 'package:netcatty_mobile/application/vault_controller.dart';
+import 'package:netcatty_mobile/domain/models/host.dart';
 import 'package:netcatty_mobile/domain/models/settings.dart';
 import 'package:netcatty_mobile/infrastructure/storage/vault_repository.dart';
 import 'package:netcatty_mobile/infrastructure/ssh/sftp_service.dart';
@@ -21,6 +24,55 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xterm2/xterm.dart';
 
 void main() {
+  testWidgets('a pending mkdir cannot follow a disconnected host to the phone',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final repository = await VaultRepository.open();
+    final phone = _MemoryMountableTransferService('local');
+    late _SftpSessions sessions;
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        vaultRepositoryProvider.overrideWithValue(repository),
+        sessionControllerProvider.overrideWith((ref) => sessions =
+            _SftpSessions(
+                SshService(), ref.read(vaultControllerProvider.notifier), ref)),
+      ],
+      child: MaterialApp(
+          home: Scaffold(body: SftpScreen(localService: Future.value(phone)))),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('SSH A'), findsOneWidget);
+    await tester.tap(find.byTooltip('新建').first);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'new-folder');
+    sessions.disconnect();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确定'));
+    await tester.pumpAndSettle();
+    expect(phone.directories, isNot(contains('/new-folder')));
+    expect(find.text('文件来源或目录已变化，请重新选择'), findsOneWidget);
+  });
+
+  testWidgets(
+      'remounting clears selections in both panes even for matching paths',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final repository = await VaultRepository.open();
+    final phone = _RemountableService('local')..files['/a.txt'] = Uint8List(1);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [vaultRepositoryProvider.overrideWithValue(repository)],
+      child: MaterialApp(
+          home: Scaffold(body: SftpScreen(localService: Future.value(phone)))),
+    ));
+    await tester.pumpAndSettle();
+    await tester.longPress(find.text('a.txt').first);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('删除所选文件'), findsOneWidget);
+    await tester.tap(find.byTooltip('更换挂载目录').last);
+    await tester.pumpAndSettle();
+    expect(phone.mountCalls, 1);
+    expect(find.byTooltip('删除所选文件'), findsNothing);
+  });
   testWidgets('unavailable server copy requires explicit phone-relay consent',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
@@ -474,6 +526,7 @@ void main() {
                   customKeys: [],
                   inputController: TerminalInputController(),
                   onSend: _ignoreSend,
+                  onPaste: _ignore,
                   onAi: _ignore,
                   onPortForward: null,
                   onSystemManagement: null,
@@ -572,6 +625,7 @@ void main() {
               customKeys: const [],
               inputController: TerminalInputController(),
               onSend: (value, {bool enter = false}) => sent.add(value),
+              onPaste: _ignore,
               onAi: _ignore,
               onPortForward: null,
               onSystemManagement: null,
@@ -620,6 +674,32 @@ void main() {
 
 void _ignore() {}
 void _ignoreSend(String value, {bool enter = false}) {}
+
+class _SftpSessions extends SessionController {
+  _SftpSessions(super.service, super.vaultController, super.ref) {
+    state = SessionState(sessions: [_OfflineSshSession()]);
+  }
+
+  void disconnect() {
+    state.active!.connected = false;
+    state = const SessionState();
+  }
+}
+
+class _OfflineSshSession extends ActiveTerminalSession {
+  _OfflineSshSession()
+      : super(
+          id: 'a',
+          host: HostProfile.create(
+              id: 'a', label: 'SSH A', hostname: 'a.invalid', username: 'user'),
+          terminal: Terminal(),
+          verifyHostKey: (_, __, ___) async => true,
+          keyboardInteractive: null,
+        );
+
+  @override
+  bool get isSsh => true;
+}
 
 class _MemoryTransferService extends FileTransferService {
   _MemoryTransferService(this.name) {

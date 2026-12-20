@@ -84,7 +84,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
     final snippets =
         ref.watch(vaultControllerProvider).data?.snippets ?? const [];
     final selectedPending = state.selectedPending;
-    final visibleSession = selectedPending == null ? state.active : null;
+    final visibleSession = state.visibleSession;
     final fullscreen = ref.watch(terminalFullscreenProvider);
     final pictureInPicture = ref.watch(terminalPictureInPictureProvider);
     final customBackground = settings.customBackground;
@@ -230,7 +230,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                                               )
                                               .activate(index),
                                           onDeleted: () =>
-                                              _confirmClose(index, session),
+                                              _confirmClose(session),
                                         ),
                                       ),
                                     );
@@ -355,6 +355,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                     customKeys: settings.terminalCustomKeys,
                     inputController: visibleSession.input,
                     onSend: ref.read(sessionControllerProvider.notifier).send,
+                    onPaste: () =>
+                        _pasteIntoTerminal(context, visibleSession, () {
+                      return identical(
+                          ref.read(sessionControllerProvider).visibleSession,
+                          visibleSession);
+                    }),
                     onAi: () => _openAi(visibleSession),
                     onPortForward: visibleSession.isSsh
                         ? () => showModalBottomSheet<void>(
@@ -478,10 +484,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
     );
   }
 
-  Future<void> _confirmClose(
-    int index,
-    ActiveTerminalSession session,
-  ) async {
+  Future<void> _confirmClose(ActiveTerminalSession session) async {
     final close = await showDialog<bool>(
           context: context,
           builder: (context) => AlertDialog(
@@ -505,6 +508,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
         ) ??
         false;
     if (!close || !mounted) return;
+    final index = ref
+        .read(sessionControllerProvider)
+        .sessions
+        .indexWhere((current) => current.id == session.id);
+    if (index < 0) return;
     await ref.read(sessionControllerProvider.notifier).close(index);
   }
 
@@ -560,9 +568,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
       final remember = await workspace.remembersHistory(session.host.id);
       final history = await workspace.conversation(session.host.id);
       if (!mounted) return;
-      // iOS only lets the Dynamic Island change while the app is leaving the
-      // foreground, so later Catty alerts are notifications; ask while the
-      // user is here (iOS asks only once).
+      // Request permission in the foreground for the notification fallback.
       if (settings.aiBackgroundAlerts) {
         unawaited(ref
             .read(liveActivityControllerProvider)

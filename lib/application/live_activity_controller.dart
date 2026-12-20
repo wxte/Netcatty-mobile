@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -116,6 +115,15 @@ class LiveActivityController {
     sessions.onCommandCaptured = schedule;
     _ref.listen(sessionControllerProvider, (_, __) => schedule());
     _ref.listen(settingsControllerProvider, (previous, next) {
+      if (previous?.aiBackgroundAlerts != next.aiBackgroundAlerts ||
+          previous?.aiBackgroundLocation != next.aiBackgroundLocation) {
+        _updateKeepAlive(_catty?.kind ?? 'idle');
+        if (!next.aiBackgroundAlerts) {
+          _alert = null;
+          unawaited(_invokeQuietly('clearNotifications'));
+          schedule();
+        }
+      }
       if (previous?.liveActivityEnabled != next.liveActivityEnabled ||
           previous?.liveActivityShowCommand != next.liveActivityShowCommand ||
           previous?.language != next.language) {
@@ -159,7 +167,7 @@ class LiveActivityController {
   CattyAlert? _catty;
   bool _background = false;
 
-  bool get _supported => !kIsWeb && Platform.isIOS;
+  bool get _supported => !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
 
   bool get _alertsOn =>
       _ref.read(settingsControllerProvider).aiBackgroundAlerts;
@@ -168,14 +176,9 @@ class LiveActivityController {
   bool get _showDetails =>
       _ref.read(settingsControllerProvider).liveActivityShowCommand;
 
-  /// Whether the last update was made while the app ran for location, so
-  /// iOS applied it even in the background (see CattyLocationKeeper in
-  /// LiveActivityBridge.swift).
-  bool _lastLive = false;
-
   /// Whether background location keeps the app running for Catty.
   bool _keepAlive = false;
-  DateTime? _backgroundAt;
+  int _alertGeneration = 0;
 
   /// Catty's state from the chat sheet: `running`, `approval`, `done`,
   /// `failed` or `idle`. While the app is in the background the Dynamic
@@ -221,8 +224,8 @@ class LiveActivityController {
   void setBackground(bool background) {
     if (_disposed || !_supported || background == _background) return;
     _background = background;
+    _alertGeneration++;
     if (background) {
-      _backgroundAt = DateTime.now();
       final catty = _catty;
       if (catty != null && _alertsOn) {
         unawaited(_show(catty, ping: catty.kind == 'approval'));
@@ -240,17 +243,21 @@ class LiveActivityController {
 
   Future<void> _show(CattyAlert alert, {required bool ping}) async {
     if (_disposed) return;
+    final generation = ++_alertGeneration;
     _alert = alert;
     _debounce?.cancel();
     final shown = await _sync(force: true, ping: ping);
-    if (!ping || _disposed) return;
-    // Updates reach the island while leaving the app, or later while the
-    // app runs for location; otherwise the alert goes out as a notification.
-    final since = _backgroundAt == null
-        ? Duration.zero
-        : DateTime.now().difference(_backgroundAt!);
-    final late = _background && since > const Duration(seconds: 3);
-    if (shown && (!late || _lastLive)) return;
+    // A successful island alert is final. Only fall back for this same
+    // event if the native side could not issue it and we're still away.
+    if (!ping ||
+        shown ||
+        _disposed ||
+        !_background ||
+        generation != _alertGeneration ||
+        _alert != alert ||
+        !_alertsOn) {
+      return;
+    }
     await _invokeQuietly('notify', {
       'kind': alert.kind,
       'title': alert.title,
@@ -296,8 +303,8 @@ class LiveActivityController {
     _debounce = Timer(const Duration(milliseconds: 250), _sync);
   }
 
-  /// Returns whether the activity was updated; with [ping] the update
-  /// carries an alert (sound and an expanded Dynamic Island).
+  /// Returns false when iOS couldn't handle the update. With [ping], only
+  /// this result permits a separate notification.
   Future<bool> _sync({bool force = false, bool ping = false}) async {
     if (_disposed) return false;
     final sessions = _ref.read(sessionControllerProvider);
@@ -326,14 +333,16 @@ class LiveActivityController {
         (_) => unawaited(_sync(force: true)),
       );
       final encoded = jsonEncode(payload);
-      _lastLive = false;
       if (!force && encoded == _lastSent) return true;
       _lastSent = encoded;
       final reply = await _channel.invokeMethod<Object?>(
         'sync',
         ping ? {...payload, 'alert': true} : payload,
       );
-      _lastLive = reply == 'live';
+      if (reply == 'notify') {
+        if (_lastSent == encoded) _lastSent = null;
+        return false;
+      }
       return true;
     } on MissingPluginException {
       // Older iOS builds without the widget extension.
@@ -348,6 +357,7 @@ class LiveActivityController {
 
   void dispose() {
     _disposed = true;
+    if (_supported) _channel.setMethodCallHandler(null);
     _debounce?.cancel();
     _refresh?.cancel();
     if (_keepAlive) {
