@@ -117,6 +117,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
   String _pendingProgress = '';
   late AiApprovalMode _approval;
   var _agentRunning = false;
+  late int _activeCommandLimit;
   List<AiAgentStep> _liveSteps = const [];
   AiAgentStep? _awaitingStep;
   Completer<bool>? _approvalDecision;
@@ -376,6 +377,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
     if (!_checkTargets()) return;
     final token = AiCancellation();
     _operation = token;
+    _activeCommandLimit = AiAgent.commandLimitFor(_approval, widget.settings);
     setState(() {
       _effortConfirmed = null;
       _sending = true;
@@ -486,6 +488,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
       service: widget.service,
       runner: runner,
       mode: _approval,
+      maxCommands: _activeCommandLimit,
       targets: _group?.tools(
               shareScreens: includeContext &&
                   _includeContext &&
@@ -596,26 +599,8 @@ class _AiChatSheetState extends State<AiChatSheet> {
   Future<void> _selectApproval(AiApprovalMode mode) async {
     if (_sending || mode == _approval) return;
     if (mode == AiApprovalMode.auto) {
-      final confirmed = await showDialog<bool>(
-            context: context,
-            builder: (context) => AlertDialog(
-              icon: const Icon(Icons.bolt),
-              title: const LText('切换到完全自动？'),
-              content: const LText(
-                  'Catty 会自己执行修改系统的命令（安装、重启服务、修改配置等），只有删除、格式化、重启机器等高危命令才会先问你。建议只在你清楚任务内容时使用。'),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(context, false),
-                  child: const LText('取消'),
-                ),
-                FilledButton(
-                  onPressed: () => Navigator.pop(context, true),
-                  child: const LText('切换'),
-                ),
-              ],
-            ),
-          ) ??
-          false;
+      final confirmed = await confirmFullAuto(context,
+          limit: widget.settings.aiAutoCommandLimit);
       if (!confirmed || !mounted) return;
     }
     final previous = _approval;
@@ -1143,6 +1128,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
                             if (_agentRunning) {
                               return _AgentRunBubble(
                                 steps: _liveSteps,
+                                limit: _activeCommandLimit,
                                 awaiting: _awaitingStep,
                                 onDecision: _decide,
                               );
@@ -1826,7 +1812,7 @@ class _MessageBubble extends StatelessWidget {
               ),
               const SizedBox(height: 8),
             ],
-            for (final step in message.steps) _AgentStepTile(step: step),
+            if (message.steps.isNotEmpty) _StepList(steps: message.steps),
             if (message.steps.isNotEmpty) const SizedBox(height: 4),
             if (user)
               SelectableText(message.content)
@@ -1907,19 +1893,20 @@ class _ThinkingBubble extends StatelessWidget {
 class _AgentRunBubble extends StatelessWidget {
   const _AgentRunBubble({
     required this.steps,
+    required this.limit,
     required this.awaiting,
     required this.onDecision,
   });
 
   final List<AiAgentStep> steps;
+  final int limit;
   final AiAgentStep? awaiting;
   final ValueChanged<bool> onDecision;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final running =
-        steps.any((step) => step.status == AiAgentStepStatus.running);
+    final running = steps.lastOrNull?.status == AiAgentStepStatus.running;
     return Align(
       alignment: Alignment.centerLeft,
       child: Container(
@@ -1950,16 +1937,25 @@ class _AgentRunBubble extends StatelessWidget {
                       .labelMedium
                       ?.copyWith(color: colors.primary),
                 ),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Tooltip(
+                    message: localized(limit == 0 ? '不限次数' : '命令次数'),
+                    child: Text(
+                      '${steps.length} / ${limit == 0 ? '∞' : limit}',
+                      key: const ValueKey('ai-command-count'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.labelMedium,
+                    ),
+                  ),
+                ),
               ],
             ),
             const SizedBox(height: 8),
-            for (final step in steps)
-              _AgentStepTile(
-                key: ObjectKey(step),
-                step: step,
-                awaiting: identical(step, awaiting),
-                onDecision: onDecision,
-              ),
+            if (steps.isNotEmpty)
+              _StepList(
+                  steps: steps, awaiting: awaiting, onDecision: onDecision),
             if (awaiting == null)
               Row(
                 mainAxisSize: MainAxisSize.min,
@@ -1981,6 +1977,51 @@ class _AgentRunBubble extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Build a small window of step cards by default. The user can still
+/// inspect the full log, including earlier steps on other terminals.
+class _StepList extends StatefulWidget {
+  const _StepList({required this.steps, this.awaiting, this.onDecision});
+
+  final List<AiAgentStep> steps;
+  final AiAgentStep? awaiting;
+  final ValueChanged<bool>? onDecision;
+
+  @override
+  State<_StepList> createState() => _StepListState();
+}
+
+class _StepListState extends State<_StepList> {
+  static const _page = 12;
+  int _visible = _page;
+
+  @override
+  Widget build(BuildContext context) {
+    final hidden =
+        (widget.steps.length - _visible).clamp(0, widget.steps.length);
+    final label = localized('查看更早的步骤');
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (hidden > 0)
+          TextButton.icon(
+            key: const ValueKey('ai-earlier-steps'),
+            onPressed: () => setState(() => _visible += _page),
+            icon: const Icon(Icons.expand_less),
+            label: Text('$label ($hidden)'),
+          ),
+        for (final step in widget.steps.skip(hidden))
+          _AgentStepTile(
+            key: ObjectKey(step),
+            step: step,
+            awaiting: identical(widget.awaiting, step),
+            onDecision: widget.onDecision,
+          ),
+      ],
     );
   }
 }

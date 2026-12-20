@@ -1,4 +1,21 @@
 const englishTranslations = <String, String>{
+  '完全自动的命令上限': 'Command limit for full auto',
+  '当前不限命令次数，可能增加用量和费用。可在执行权限设置中自定义。':
+      'There’s no command limit. This may increase usage and costs. You can set a limit in Permissions.',
+  '不限次数': 'Unlimited',
+  '自定义次数': 'Custom limit',
+  '每次提问': 'Per request',
+  '命令次数': 'Command count',
+  '请输入正整数': 'Enter a positive whole number',
+  '所有终端共用次数，下次提问生效。不限次数时可能增加用量和费用。':
+      'All selected terminals share this limit starting with your next request. Unlimited runs may increase usage and cost.',
+  '查看更早的步骤': 'Show earlier steps',
+  '工具调用标识缺失或重复，本批命令未执行':
+      'A tool call ID was missing or duplicated. No commands from this batch were run.',
+  '服务商重复返回同一条修改命令，已停止以免重复执行':
+      'The provider repeated a modifying command. Stopped to avoid running it twice.',
+  '连续多轮未取得进展，已暂停。请检查终端连接和上面的步骤。':
+      'Paused after repeated tool calls made no progress. Check the connection and the steps above.',
   '清除搜索': 'Clear search',
   '没有匹配的主机': 'No matching hosts',
   '请更换关键词或分组。': 'Try a different search or group.',

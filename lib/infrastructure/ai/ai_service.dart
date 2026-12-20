@@ -75,14 +75,33 @@ class AiChatMessage {
 
   static String _commandLine(AiAgentStep step) {
     final target = isAiSessionAlias(step.targetId) ? '[${step.targetId}] ' : '';
-    return '- $target`${step.command}` (${step.historyLine})';
+    final command = step.command.length <= 3900
+        ? step.command
+        : '${String.fromCharCodes(step.command.runes.take(1800))}…';
+    return '- $target`$command` (${step.historyLine})';
+  }
+
+  String _stepHistory() {
+    final recent = <String>[];
+    var remaining = 4096;
+    for (final step in steps.reversed) {
+      final line = _commandLine(step);
+      remaining -= line.length + 1;
+      if (remaining < 0) break;
+      recent.add(line);
+    }
+    return [
+      'Command steps for this reply:',
+      if (steps.length > recent.length)
+        '${steps.length - recent.length} earlier command steps omitted.',
+      ...recent.reversed,
+    ].join('\n');
   }
 
   Map<String, String> toApiMessage() => {
         'role': role.name,
         'content': [
-          if (steps.isNotEmpty)
-            'Command steps for this reply:\n${steps.map(_commandLine).join('\n')}',
+          if (steps.isNotEmpty) _stepHistory(),
           content,
           if (command?.isNotEmpty == true) 'Suggested command:\n$command',
         ].join('\n\n'),

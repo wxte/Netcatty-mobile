@@ -4,6 +4,7 @@ const minTerminalFontSize = 6.0;
 const maxTerminalFontSize = 24.0;
 const defaultAiModel = 'gpt-4.1-mini';
 const maxAiChatHistoryMessages = 30;
+const defaultLimitedAiCommands = 15;
 const defaultAiReasoningEffort = 'default';
 const supportedAiReasoningEfforts = <String>[
   defaultAiReasoningEffort,
@@ -80,6 +81,7 @@ class AppSettings {
     this.aiReasoningEffort = defaultAiReasoningEffort,
     this.aiIncludeTerminalContext = false,
     this.aiApprovalMode = 'readonly',
+    this.aiAutoCommandLimit = 0,
     this.aiBackgroundAlerts = true,
     this.aiBackgroundLocation = false,
     this.autoSyncEnabled = false,
@@ -167,6 +169,14 @@ class AppSettings {
               .contains(json['aiApprovalMode'])
           ? json['aiApprovalMode'] as String
           : 'readonly',
+      // Missing in older builds. Don't silently remove a configured cap
+      // when its stored value is malformed.
+      aiAutoCommandLimit: !json.containsKey('aiAutoCommandLimit')
+          ? 0
+          : switch (json['aiAutoCommandLimit']) {
+              final int n when n >= 0 => n,
+              _ => defaultLimitedAiCommands,
+            },
       aiBackgroundAlerts: json['aiBackgroundAlerts'] != false,
       aiBackgroundLocation: json['aiBackgroundLocation'] == true,
       autoSyncEnabled: json['autoSyncEnabled'] == true,
@@ -224,6 +234,10 @@ class AppSettings {
   /// own, asks for changes) or 'auto' (asks only for dangerous commands).
   final String aiApprovalMode;
 
+  /// Maximum command calls per full-auto request, shared by all selected
+  /// sessions. Zero disables the count limit.
+  final int aiAutoCommandLimit;
+
   /// Alert in the Dynamic Island (or a notification) when Catty finishes or
   /// waits for approval while the app is in the background.
   final bool aiBackgroundAlerts;
@@ -262,6 +276,7 @@ class AppSettings {
     String? aiReasoningEffort,
     bool? aiIncludeTerminalContext,
     String? aiApprovalMode,
+    int? aiAutoCommandLimit,
     bool? aiBackgroundAlerts,
     bool? aiBackgroundLocation,
     bool? autoSyncEnabled,
@@ -303,6 +318,7 @@ class AppSettings {
         aiIncludeTerminalContext:
             aiIncludeTerminalContext ?? this.aiIncludeTerminalContext,
         aiApprovalMode: aiApprovalMode ?? this.aiApprovalMode,
+        aiAutoCommandLimit: aiAutoCommandLimit ?? this.aiAutoCommandLimit,
         aiBackgroundAlerts: aiBackgroundAlerts ?? this.aiBackgroundAlerts,
         aiBackgroundLocation: aiBackgroundLocation ?? this.aiBackgroundLocation,
         autoSyncEnabled: autoSyncEnabled ?? this.autoSyncEnabled,
@@ -336,6 +352,7 @@ class AppSettings {
         'aiReasoningEffort': aiReasoningEffort,
         'aiIncludeTerminalContext': aiIncludeTerminalContext,
         'aiApprovalMode': aiApprovalMode,
+        'aiAutoCommandLimit': aiAutoCommandLimit,
         'aiBackgroundAlerts': aiBackgroundAlerts,
         'aiBackgroundLocation': aiBackgroundLocation,
         'autoSyncEnabled': autoSyncEnabled,

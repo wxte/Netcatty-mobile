@@ -2,6 +2,32 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:netcatty_mobile/domain/models/settings.dart';
 
 void main() {
+  test('full auto has no command cap by default, including old settings', () {
+    expect(const AppSettings().aiAutoCommandLimit, 0);
+    final legacy = AppSettings.fromJson({'aiApprovalMode': 'auto'});
+    expect(legacy.aiAutoCommandLimit, 0);
+    expect(legacy.aiApprovalMode, 'auto');
+  });
+
+  test('full auto limit persists independently of mode and other fields', () {
+    for (final limit in [0, 1, 15, 80, 200000]) {
+      final settings = const AppSettings(aiReasoningEffort: 'max')
+          .copyWith(aiAutoCommandLimit: limit)
+          .copyWith(aiApprovalMode: 'confirm');
+      final saved = AppSettings.fromJson(settings.toJson());
+      expect(saved.aiApprovalMode, 'confirm');
+      expect(saved.aiReasoningEffort, 'max');
+      expect(saved.aiAutoCommandLimit, limit);
+    }
+  });
+
+  test('corrupt saved command limits do not imply unlimited permission', () {
+    for (final value in [-4, '0', null, true, 1.5, '']) {
+      final settings = AppSettings.fromJson({'aiAutoCommandLimit': value});
+      expect(settings.aiAutoCommandLimit, defaultLimitedAiCommands);
+    }
+  });
+
   test('legacy single AI model migrates into the model list', () {
     final settings = AppSettings.fromJson({
       'aiModel': 'custom-model',

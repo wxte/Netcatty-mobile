@@ -52,7 +52,7 @@ AiAgent agentFor(
   AgentCommandRunner? runner,
   AiApprovalMode mode = AiApprovalMode.readOnly,
   Future<bool> Function(AiAgentStep)? approve,
-  int maxCommands = 15,
+  int? maxCommands,
   String terminal = '',
   List<AiSessionTarget> targets = const [],
 }) {
@@ -561,6 +561,120 @@ void main() {
   });
 
   group('AiAgent', () {
+    test('full auto keeps working across alternating reads and commands',
+        () async {
+      final requests = <Map<String, dynamic>>[];
+      final runner = FakeRunner();
+      final agent = agentFor([
+        for (var i = 1; i <= 32; i++) ...[
+          completion({
+            'tool_calls': [toolCall('r$i', 'read_terminal', {})]
+          }),
+          completion({
+            'tool_calls': [
+              toolCall('c$i', 'run_command', {'command': 'echo $i'})
+            ]
+          }),
+        ],
+        completion({'content': 'complete'}),
+      ], requests, mode: AiApprovalMode.auto, runner: runner);
+      expect((await runAgent(agent)).content, 'complete');
+      expect(runner.commands, hasLength(32));
+      expect(requests, hasLength(65));
+      expect((requests.first['messages'] as List).first['content'],
+          contains('no fixed command count limit'));
+      expect(requests.map((r) => r['tool_choice']), everyElement('auto'));
+    });
+
+    test('identical shell errors do not keep a full-auto task alive forever',
+        () async {
+      final requests = <Map<String, dynamic>>[];
+      final runner = FakeRunner((_) => const AgentCommandResult(
+          stdout: '', stderr: 'not ready', exitCode: 1));
+      final agent = agentFor([
+        for (var i = 0; i < 16; i++)
+          completion({
+            'tool_calls': [
+              toolCall('err$i', 'run_command', {'command': 'uptime'})
+            ]
+          }),
+        completion({'content': 'blocked'}),
+      ], requests, mode: AiApprovalMode.auto, runner: runner);
+      expect((await runAgent(agent)).content, 'blocked');
+      expect(requests.last['tool_choice'], 'none');
+      expect((requests.last['messages'] as List).last['content'],
+          contains('no progress'));
+      expect(runner.commands, hasLength(16));
+    });
+
+    test(
+        'repeated invalid calls end with a tool-free summary even in full auto',
+        () async {
+      final requests = <Map<String, dynamic>>[];
+      final runner = FakeRunner();
+      final agent = agentFor([
+        for (var i = 0; i < 15; i++)
+          completion({
+            'tool_calls': [toolCall('bad$i', 'run_command', {})]
+          }),
+        completion({
+          'tool_calls': [
+            toolCall('late', 'run_command', {'command': 'uptime'})
+          ]
+        }),
+      ], requests, mode: AiApprovalMode.auto, runner: runner);
+      expect((await runAgent(agent)).content, contains('未取得进展'));
+      expect(requests.last['tool_choice'], 'none');
+      expect(runner.commands, isEmpty);
+    });
+
+    test('read-only and confirm keep the original 15-command budget', () async {
+      for (final mode in [AiApprovalMode.readOnly, AiApprovalMode.confirm]) {
+        final requests = <Map<String, dynamic>>[];
+        final runner = FakeRunner();
+        final agent = agentFor([
+          completion({
+            'tool_calls': [
+              for (var i = 0; i < 16; i++)
+                toolCall('c$i', 'run_command', {'command': 'uptime'}),
+            ]
+          }),
+          completion({'content': 'summary'}),
+        ], requests, mode: mode, runner: runner, approve: (_) async => true);
+        expect((await runAgent(agent)).content, 'summary');
+        expect(runner.commands, hasLength(15));
+        expect(requests.last['tool_choice'], 'none');
+      }
+    });
+
+    test('duplicate tool IDs in a batch do not run partially', () async {
+      final runner = FakeRunner();
+      final agent = agentFor([
+        completion({
+          'tool_calls': [
+            toolCall('same', 'run_command', {'command': 'uptime'}),
+            toolCall('same', 'run_command', {'command': 'date'}),
+          ]
+        }),
+      ], [], mode: AiApprovalMode.auto, runner: runner);
+      await expectLater(runAgent(agent), throwsStateError);
+      expect(runner.commands, isEmpty);
+    });
+
+    test('a replayed modifying tool call is not executed twice', () async {
+      final runner = FakeRunner();
+      final agent = agentFor([
+        for (var i = 0; i < 2; i++)
+          completion({
+            'tool_calls': [
+              toolCall('same', 'run_command', {'command': 'mkdir demo'}),
+            ]
+          }),
+      ], [], mode: AiApprovalMode.auto, runner: runner);
+      await expectLater(runAgent(agent), throwsStateError);
+      expect(runner.commands, ['mkdir demo']);
+    });
+
     test('bounds terminal reads and invalid calls independently of commands',
         () async {
       final requests = <Map<String, dynamic>>[];
@@ -853,13 +967,14 @@ void main() {
     AiAgent agentWith(
       Future<http.Response> Function(http.Request request) handler,
       FakeRunner runner, {
-      int maxCommands = 15,
+      int? maxCommands,
+      AiApprovalMode mode = AiApprovalMode.readOnly,
     }) =>
         AiAgent(
           service: AiService(client: MockClient(handler)),
           runner: runner,
           maxCommands: maxCommands,
-          mode: AiApprovalMode.readOnly,
+          mode: mode,
           approve: (_) async => fail('approval was not expected'),
           onSteps: (_) {},
           readTerminal: () => '',
@@ -1071,6 +1186,46 @@ void main() {
         expect(requests, 2);
         expect(token.effortConfirmed, missing == 0);
       }
+    });
+
+    test('full auto Ultra accepts more than 15 calls from multiple agents',
+        () async {
+      final runner = FakeRunner();
+      var requests = 0;
+      final agent = agentWith((request) async {
+        if (++requests == 1) {
+          return okJson({
+            'output': [
+              for (var i = 1; i <= 16; i++)
+                {
+                  'type': 'function_call',
+                  'agent': {'agent_name': i.isOdd ? '/root' : '/root/check'},
+                  'call_id': 'cmd$i',
+                  'name': 'run_command',
+                  'arguments': jsonEncode({'command': 'echo $i'}),
+                },
+            ]
+          });
+        }
+        final input = jsonDecode(request.body)['input'] as List;
+        expect(input.where((entry) => entry['type'] == 'function_call_output'),
+            hasLength(16));
+        return okJson({
+          'output': [
+            {
+              'type': 'message',
+              'phase': 'final_answer',
+              'agent': {'agent_name': '/root'},
+              'content': 'complete',
+            }
+          ]
+        });
+      }, runner, mode: AiApprovalMode.auto);
+      final result =
+          await runWith(agent, model: 'gpt-6.3-astra', effort: 'ultra');
+      expect(result.content, 'complete');
+      expect(requests, 2);
+      expect(runner.commands, hasLength(16));
     });
 
     test('Ultra rejects an over-budget batch before the first command',

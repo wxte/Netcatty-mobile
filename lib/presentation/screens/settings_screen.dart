@@ -1033,6 +1033,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ]),
             _note(
                 'Catty 的命令在单独的 SSH 通道里运行，不会影响你正在用的终端。删除文件、格式化磁盘、重启机器、清空防火墙等高危命令在任何模式下都会先问你。聊天窗口输入框左侧也可以随时切换。'),
+            _groupLabel('完全自动的命令上限'),
+            _autoLimitOptions(
+                ref.watch(settingsControllerProvider).aiAutoCommandLimit),
+            _note('所有终端共用次数，下次提问生效。不限次数时可能增加用量和费用。'),
           ]),
         _SettingsSection.security => _page('安全与隐私', [
             const Card(
@@ -1197,28 +1201,54 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
   }
 
+  Widget _autoLimitOptions(int limit) {
+    final check =
+        Icon(Icons.check, color: Theme.of(context).colorScheme.primary);
+    return _group([
+      ListTile(
+        key: const ValueKey('ai-limit-unlimited'),
+        leading: const Icon(Icons.all_inclusive),
+        title: const LText('不限次数'),
+        trailing: limit == 0 ? check : null,
+        selected: limit == 0,
+        onTap: () => _saveAutoLimit(0),
+      ),
+      ListTile(
+        key: const ValueKey('ai-limit-custom'),
+        leading: const Icon(Icons.tag),
+        title: const LText('自定义次数'),
+        subtitle: limit > 0 ? Text('$limit') : null,
+        trailing: limit > 0 ? check : const Icon(Icons.chevron_right),
+        selected: limit > 0,
+        onTap: () async {
+          final result = await showModalBottomSheet<int>(
+            context: context,
+            isScrollControlled: true,
+            useSafeArea: true,
+            builder: (_) => _AutoLimitEditor(initialLimit: limit),
+          );
+          if (result != null && mounted) await _saveAutoLimit(result);
+        },
+      ),
+    ]);
+  }
+
+  Future<void> _saveAutoLimit(int limit) async {
+    try {
+      final current = await ref.read(vaultRepositoryProvider).loadSettings();
+      if (!mounted || current.aiAutoCommandLimit == limit) return;
+      await ref
+          .read(settingsControllerProvider.notifier)
+          .update(current.copyWith(aiAutoCommandLimit: limit));
+    } catch (_) {
+      _message('保存失败，请重试');
+    }
+  }
+
   Future<void> _setApprovalMode(AiApprovalMode mode) async {
     if (mode == AiApprovalMode.auto) {
-      final confirmed = await showDialog<bool>(
-            context: context,
-            builder: (context) => AlertDialog(
-              icon: const Icon(Icons.bolt),
-              title: const LText('切换到完全自动？'),
-              content: const LText(
-                  'Catty 会自己执行修改系统的命令（安装、重启服务、修改配置等），只有删除、格式化、重启机器等高危命令才会先问你。建议只在你清楚任务内容时使用。'),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(context, false),
-                  child: const LText('取消'),
-                ),
-                FilledButton(
-                  onPressed: () => Navigator.pop(context, true),
-                  child: const LText('切换'),
-                ),
-              ],
-            ),
-          ) ??
-          false;
+      final confirmed = await confirmFullAuto(context,
+          limit: ref.read(settingsControllerProvider).aiAutoCommandLimit);
       if (!confirmed || !mounted) return;
     }
     final current = await ref.read(vaultRepositoryProvider).loadSettings();
@@ -1858,6 +1888,82 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         context,
       ).showSnackBar(SnackBar(content: LText(value)));
     }
+  }
+}
+
+class _AutoLimitEditor extends StatefulWidget {
+  const _AutoLimitEditor({required this.initialLimit});
+  final int initialLimit;
+
+  @override
+  State<_AutoLimitEditor> createState() => _AutoLimitEditorState();
+}
+
+class _AutoLimitEditorState extends State<_AutoLimitEditor> {
+  late String _text =
+      widget.initialLimit > 0 ? widget.initialLimit.toString() : '';
+
+  // Validate the whole pasted value. Stripping characters would turn
+  // negative or fractional numbers into a different, valid command cap.
+  int? get _limit {
+    final value = int.tryParse(_text.trim(), radix: 10);
+    return value != null && value > 0 ? value : null;
+  }
+
+  void _save() {
+    final limit = _limit;
+    if (limit != null) Navigator.pop(context, limit);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final valid = _limit != null;
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(children: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const LText('取消'),
+              ),
+              Expanded(
+                  child: LText(
+                '每次提问',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.titleMedium,
+              )),
+              TextButton(
+                key: const ValueKey('ai-limit-save'),
+                onPressed: valid ? _save : null,
+                child: const LText('保存'),
+              ),
+            ]),
+            Flexible(
+                child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+              child: TextFormField(
+                key: const ValueKey('ai-limit-input'),
+                initialValue: _text,
+                autofocus: true,
+                keyboardType: TextInputType.number,
+                textInputAction: TextInputAction.done,
+                onChanged: (text) => setState(() => _text = text),
+                onFieldSubmitted: (_) => _save(),
+                decoration: LInputDecoration(
+                  labelText: '命令次数',
+                  hintText: '$defaultLimitedAiCommands',
+                  errorText: valid || _text.isEmpty ? null : '请输入正整数',
+                ),
+              ),
+            )),
+          ],
+        ),
+      ),
+    );
   }
 }
 

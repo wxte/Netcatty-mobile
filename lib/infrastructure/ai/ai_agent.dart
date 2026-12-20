@@ -9,6 +9,7 @@ import '../../domain/models/settings.dart';
 import 'ai_agent_step.dart';
 import 'ai_reply_parser.dart';
 import 'ai_service.dart';
+import 'ai_tool_history.dart';
 import 'command_risk.dart';
 
 export 'ai_agent_step.dart';
@@ -189,7 +190,7 @@ class AiAgent {
     required this.readTerminal,
     required this.filter,
     this.targets = const <AiSessionTarget>[],
-    this.maxCommands = 15,
+    this.maxCommands,
   });
 
   final AiService service;
@@ -207,7 +208,15 @@ class AiAgent {
   /// When nonempty, these are the only routes for both tools. The default
   /// [runner] and [readTerminal] are only used for single-terminal requests.
   final List<AiSessionTarget> targets;
-  final int maxCommands;
+
+  /// An explicit per-request override. Otherwise read the mode's setting
+  /// once at the start of run(). Zero means no command count limit.
+  final int? maxCommands;
+
+  static int commandLimitFor(AiApprovalMode mode, AppSettings settings) =>
+      mode == AiApprovalMode.auto && settings.aiAutoCommandLimit >= 0
+          ? settings.aiAutoCommandLimit
+          : defaultLimitedAiCommands;
 
   /// Steps of the current run, also available after an error or a stop.
   final steps = <AiAgentStep>[];
@@ -355,8 +364,17 @@ class AiAgent {
     }
     final grouped = sessions.isNotEmpty;
     final availableTools = grouped ? _toolsFor(sessions.values) : tools;
+    final limit = maxCommands ?? commandLimitFor(mode, settings);
+    final prompt = grouped ? _sessionPrompt : systemPrompt;
+    final budget = limit == 0
+        ? 'There is no fixed command count limit for this request. Do not '
+            'pause for a continuation message based on a previous limit. '
+            'Stop and explain if blocked or if further attempts would repeat '
+            'the same work without progress.'
+        : 'For this request all terminals and agents share a maximum of '
+            '$limit run_command calls.';
     final messages = <Map<String, dynamic>>[
-      {'role': 'system', 'content': grouped ? _sessionPrompt : systemPrompt},
+      {'role': 'system', 'content': '$prompt\n$budget'},
       if (summary.isNotEmpty)
         {
           'role': 'user',
@@ -378,18 +396,30 @@ class AiAgent {
       ...history.map((message) => message.toApiMessage()),
       {'role': 'user', 'content': request},
     ];
+    final historyWindow = AiToolHistory(messages);
     var commands = 0;
-    // Repeated terminal reads and invalid arguments can otherwise keep
-    // requesting new completions forever without using the command budget.
-    var roundsWithoutCommands = 0;
+    bool limitReached() => limit != 0 && commands >= limit;
+    // Idle rounds are consecutive, not cumulative. A custom limit of one
+    // command must still allow the model to inspect terminals beforehand.
+    final idleLimit = mode == AiApprovalMode.auto || limit == 0
+        ? defaultLimitedAiCommands
+        : limit;
+    var idleRounds = 0;
+    final screens = <String, String>{};
+    final lastFailure = <String, (String, String)>{};
+    final writes = <(String, String, String)>{};
     while (true) {
       cancellation.check();
-      final commandLimit = commands >= maxCommands;
-      final atLimit = commandLimit || roundsWithoutCommands >= maxCommands;
+      final commandLimit = limitReached();
+      final stalled = idleRounds >= idleLimit;
+      final atLimit = commandLimit || stalled;
       if (atLimit) {
+        final reason = commandLimit
+            ? 'You have reached the tool limit for this request.'
+            : 'Repeated tool attempts made no progress. Explain the blocker.';
         messages.add({
           'role': 'user',
-          'content': 'You have reached the tool limit for this request. '
+          'content': '$reason '
               'Do not call any more tools. Summarize what you found and did, '
               'what is unfinished, and the next steps.',
         });
@@ -410,28 +440,53 @@ class AiAgent {
           },
         },
       );
+      cancellation.check();
       final calls = reply['tool_calls'];
       if (calls is! List ||
           calls.isEmpty ||
           atLimit ||
           mode == AiApprovalMode.suggest) {
-        return _finish(AiService.contentText(reply['content']), commandLimit);
+        return _finish(AiService.contentText(reply['content']),
+            commandLimit ? limit : null,
+            stalled: stalled);
+      }
+      // Reject ambiguous batches before executing even their first command.
+      // A relay may reuse IDs on later turns, so only guard exact replays
+      // of the same modifying call on the same terminal across turns.
+      final ids = <String>{};
+      for (final call in calls) {
+        final id = call is Map ? call['id']?.toString().trim() : null;
+        if (id == null || id.isEmpty || !ids.add(id)) {
+          throw StateError('工具调用标识缺失或重复，本批命令未执行');
+        }
+        final tool = call['function'];
+        if (tool is! Map || tool['name'] != 'run_command') continue;
+        final args = _arguments(tool['arguments']);
+        final command = args['command'];
+        if (command is! String || command.trim().isEmpty) continue;
+        final target = args['session_id']?.toString() ?? '';
+        if (classifyCommand(command.trim()) != CommandRisk.readOnly &&
+            !writes.add((id, target, command.trim()))) {
+          throw StateError('服务商重复返回同一条修改命令，已停止以免重复执行');
+        }
       }
       // Calls from all agents share the original request budget. Do not
       // execute a partial batch when the remaining budget is insufficient.
-      if (supportsReasoning && settings.aiReasoningEffort == 'ultra') {
+      if (limit != 0 &&
+          supportsReasoning &&
+          settings.aiReasoningEffort == 'ultra') {
         final requested = calls.whereType<Map>().where((call) {
           final tool = call['function'];
           return tool is Map && tool['name'] == 'run_command';
         }).length;
-        if (requested > maxCommands - commands) {
+        if (requested > limit - commands) {
           throw StateError('本轮命令数量超过剩余额度，已停止本批操作');
         }
       }
       // Echo the assistant turn as received (some providers require their
       // reasoning fields back alongside the tool calls).
       messages.add({...reply, 'role': 'assistant'});
-      final previousCommands = commands;
+      var progressed = false;
       for (final call in calls.whereType<Map>()) {
         cancellation.check();
         final function = call['function'];
@@ -450,10 +505,15 @@ class AiAgent {
               'on the current terminal.';
         } else if (name == 'read_terminal') {
           result = _readScreen(target);
+          final alias = target?.alias ?? '';
+          if (mode == AiApprovalMode.auto && screens[alias] != result) {
+            screens[alias] = result;
+            progressed = true;
+          }
         } else {
           final raw = arguments['command'];
           final command = raw is String ? raw.trim() : '';
-          if (commands >= maxCommands) {
+          if (limitReached()) {
             result = 'Not run: the command limit for this request is reached.';
           } else if (command.isEmpty) {
             result = 'Not run: the "command" argument is missing.';
@@ -466,6 +526,18 @@ class AiAgent {
               timeout: _timeout(arguments['timeout_seconds']),
               cancellation: cancellation,
             );
+            if (steps.last.status == AiAgentStepStatus.done) {
+              // A new shell error is useful evidence. Repeating the same
+              // failed operation with unchanged output is not progress.
+              final alias = target?.alias ?? '';
+              if (steps.last.exitCode == 0) {
+                lastFailure.remove(alias);
+                progressed = true;
+              } else if (lastFailure[alias] != (command, result)) {
+                lastFailure[alias] = (command, result);
+                progressed = true;
+              }
+            }
           }
         }
         messages.add({
@@ -474,11 +546,13 @@ class AiAgent {
           'content': target == null ? result : '[${target.alias}] $result',
         });
       }
-      if (commands == previousCommands) roundsWithoutCommands++;
+      historyWindow.compact();
+      idleRounds = progressed ? 0 : idleRounds + 1;
     }
   }
 
-  AiChatMessage _finish(String content, bool commandLimit) {
+  AiChatMessage _finish(String content, int? maxCommands,
+      {required bool stalled}) {
     var text = content.trim();
     String? command;
     if (text.startsWith('{') || text.startsWith('```')) {
@@ -487,8 +561,13 @@ class AiAgent {
       command = parsed.command;
     }
     if (text.isEmpty && (command == null || command.isEmpty)) {
-      if (!commandLimit) throw const FormatException('AI 返回了空回复');
-      text = '已达到本次最多执行 $maxCommands 条命令的上限，请查看上面的步骤结果，或继续提问。';
+      if (maxCommands != null) {
+        text = '已达到本次最多执行 $maxCommands 条命令的上限，请查看上面的步骤结果，或继续提问。';
+      } else if (stalled) {
+        text = '连续多轮未取得进展，已暂停。请检查终端连接和上面的步骤。';
+      } else {
+        throw const FormatException('AI 返回了空回复');
+      }
     }
     return AiChatMessage(
       role: AiChatRole.assistant,
