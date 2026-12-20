@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:netcatty_mobile/domain/models/host.dart';
 import 'package:netcatty_mobile/domain/models/settings.dart';
 import 'package:netcatty_mobile/infrastructure/ai/ai_agent.dart';
 import 'package:netcatty_mobile/infrastructure/ai/ai_service.dart';
@@ -53,6 +54,7 @@ AiAgent agentFor(
   Future<bool> Function(AiAgentStep)? approve,
   int maxCommands = 15,
   String terminal = '',
+  List<AiSessionTarget> targets = const [],
 }) {
   var index = 0;
   return AiAgent(
@@ -67,20 +69,47 @@ AiAgent agentFor(
     approve: approve ?? (_) async => fail('approval was not expected'),
     onSteps: (_) {},
     readTerminal: () => terminal,
+    targets: targets,
     filter: (text) => text.replaceAll('secret-token', '[REDACTED]'),
     maxCommands: maxCommands,
   );
 }
 
-Future<AiChatMessage> runAgent(AiAgent agent) => agent.run(
+Future<AiChatMessage> runAgent(AiAgent agent, {AiCancellation? cancellation}) =>
+    agent.run(
       request: '磁盘怎么样',
       history: const [],
       settings: const AppSettings(),
       apiKey: 'key',
       model: 'model',
       hostSummary: 'SSH session demo',
-      cancellation: AiCancellation(),
+      cancellation: cancellation ?? AiCancellation(),
     );
+
+AiSessionTarget session(
+  String alias, {
+  FakeRunner? runner,
+  bool Function()? connected,
+  String Function()? read,
+}) =>
+    AiSessionTarget(
+      alias: alias,
+      label: 'local-label-$alias',
+      host: HostProfile.create(
+        id: 'local-id-$alias',
+        label: 'local-host-$alias',
+        hostname: 'local-hostname-$alias',
+        username: 'local-username-$alias',
+      ),
+      runner: runner,
+      isConnected: connected ?? () => true,
+      readTerminal: read ?? () => 'screen $alias secret-token',
+    );
+
+List<String> toolResults(Map<String, dynamic> request) => [
+      for (final message in request['messages'] as List)
+        if (message['role'] == 'tool') message['content'] as String,
+    ];
 
 void main() {
   group('classifyCommand', () {
@@ -178,6 +207,356 @@ void main() {
           isTrue);
       expect(AiApprovalMode.fromId('bogus'), AiApprovalMode.readOnly);
       expect(const AppSettings().aiApprovalMode, 'readonly');
+    });
+  });
+
+  group('Authorized terminals', () {
+    test('routes screens and commands by alias and redacts both', () async {
+      final requests = <Map<String, dynamic>>[];
+      final first = FakeRunner(), fallback = FakeRunner();
+      final second = FakeRunner((_) => const AgentCommandResult(
+          stdout: 'second secret-token', stderr: '', exitCode: 0));
+      final agent = agentFor(
+          [
+            completion({
+              'tool_calls': [
+                toolCall('a', 'read_terminal', {'session_id': 'T2'}),
+                toolCall('b', 'run_command',
+                    {'session_id': 'T2', 'command': 'uptime'}),
+                toolCall('c', 'run_command',
+                    {'session_id': 'T1', 'command': 'df -h'}),
+                toolCall('d', 'read_terminal', {'session_id': 'T3'}),
+                toolCall(
+                    'e', 'run_command', {'session_id': 'T3', 'command': 'ls'}),
+              ],
+            }),
+            completion({'content': 'ok'}),
+          ],
+          requests,
+          runner: fallback,
+          terminal: 'local-fallback',
+          targets: [
+            session('T1', runner: first),
+            session('T2', runner: second),
+            session('T3'),
+          ]);
+
+      final reply = await runAgent(agent);
+
+      expect(first.commands, ['df -h']);
+      expect(second.commands, ['uptime']);
+      expect(fallback.commands, isEmpty);
+      expect(reply.steps.map((s) => s.targetId), ['T2', 'T1', 'T3']);
+      expect(reply.steps.last.status, AiAgentStepStatus.blocked);
+      final results = toolResults(requests.last);
+      expect(results[0], '[T2] screen T2 [REDACTED]');
+      expect(
+          results[1], allOf(startsWith('[T2]'), contains('second [REDACTED]')));
+      expect(
+          results[2], allOf(startsWith('[T1]'), contains('output of df -h')));
+      expect(results[3], '[T3] screen T3 [REDACTED]');
+      expect(results[4], startsWith('[T3] Not run'));
+      expect(jsonEncode(requests), isNot(contains('local-')));
+      expect(jsonEncode(requests), isNot(contains('secret-token')));
+
+      final tools = requests.first['tools'] as List;
+      final converted =
+          AiService.responsesRequest(requests.first)['tools'] as List;
+      for (final tool in tools) {
+        final function = tool['function'];
+        final params = function['parameters'];
+        expect(params['required'], contains('session_id'));
+        expect(
+            params['properties']['session_id']['enum'],
+            function['name'] == 'run_command'
+                ? ['T1', 'T2']
+                : ['T1', 'T2', 'T3']);
+        expect(
+            converted.singleWhere(
+                (t) => t['name'] == function['name'])['parameters'],
+            params);
+      }
+    });
+
+    test('missing, unselected or malformed targets never fall back', () async {
+      final requests = <Map<String, dynamic>>[];
+      final runner = FakeRunner();
+      var reads = 0;
+      final calls = <Map<String, dynamic>>[];
+      for (final id in [
+        null,
+        'T2',
+        ' T1',
+        't1',
+        '',
+        1,
+        ['T1']
+      ]) {
+        final args = {if (id != null) 'session_id': id};
+        calls.add(toolCall('read$id', 'read_terminal', args));
+        calls
+            .add(toolCall('run$id', 'run_command', {...args, 'command': 'ls'}));
+      }
+      final agent = agentFor(
+          [
+            completion({'tool_calls': calls}),
+            completion({'content': 'ok'}),
+          ],
+          requests,
+          runner: runner,
+          terminal: 'local-fallback',
+          targets: [
+            session('T1', runner: runner, read: () => 'read ${++reads}'),
+          ]);
+
+      await runAgent(agent);
+
+      expect(runner.commands, isEmpty);
+      expect(reads, 0);
+      expect(
+          toolResults(requests.last), everyElement(contains('unauthorized')));
+    });
+
+    test('rejects ambiguous or unsafe local aliases before sending', () async {
+      for (final alias in ['T1', 'local-hostname']) {
+        final requests = <Map<String, dynamic>>[];
+        final agent =
+            agentFor([], requests, targets: [session('T1'), session(alias)]);
+        await expectLater(runAgent(agent), throwsArgumentError);
+        expect(requests, isEmpty);
+      }
+    });
+
+    test('screen-only group omits command tool and respects disabled sharing',
+        () async {
+      final requests = <Map<String, dynamic>>[];
+      final runner = FakeRunner();
+      final agent = agentFor(
+          [
+            completion({
+              'tool_calls': [
+                toolCall('a', 'read_terminal', {'session_id': 'T1'}),
+                toolCall(
+                    'b', 'run_command', {'session_id': 'T1', 'command': 'ls'}),
+              ],
+            }),
+            completion({'content': 'ok'}),
+          ],
+          requests,
+          runner: runner,
+          terminal: 'local-fallback',
+          targets: [
+            session('T1', read: () => ''),
+          ]);
+
+      await runAgent(agent);
+
+      expect((requests.first['tools'] as List).single['function']['name'],
+          'read_terminal');
+      expect(toolResults(requests.last).first, contains('not shared'));
+      expect(runner.commands, isEmpty);
+    });
+
+    test('checks connection before approval, after approval and before reading',
+        () async {
+      final requests = <Map<String, dynamic>>[];
+      final runner = FakeRunner();
+      var connected = true;
+      final asked = <String>[];
+      var reads = 0;
+      final agent = agentFor(
+        [
+          completion({
+            'tool_calls': [
+              toolCall(
+                  'a', 'run_command', {'session_id': 'T1', 'command': 'ls'}),
+              toolCall(
+                  'b', 'run_command', {'session_id': 'T2', 'command': 'ls'}),
+              toolCall('c', 'read_terminal', {'session_id': 'T2'}),
+            ],
+          }),
+          completion({'content': 'ok'}),
+        ],
+        requests,
+        mode: AiApprovalMode.confirm,
+        runner: runner,
+        targets: [
+          session('T1', runner: runner, connected: () => false),
+          session('T2',
+              runner: runner,
+              connected: () => connected,
+              read: () => 'read ${++reads}'),
+        ],
+        approve: (step) async {
+          asked.add(step.targetId);
+          expect(step.targetLabel, 'local-label-T2');
+          connected = false;
+          return true;
+        },
+      );
+
+      final reply = await runAgent(agent);
+
+      expect(asked, ['T2']);
+      expect(reads, 0);
+      expect(runner.commands, isEmpty);
+      expect(reply.steps.map((s) => s.status),
+          everyElement(AiAgentStepStatus.blocked));
+      expect(
+          toolResults(requests.last), everyElement(contains('disconnected')));
+    });
+
+    test('approvals are target-specific and the command budget is shared',
+        () async {
+      final requests = <Map<String, dynamic>>[];
+      final first = FakeRunner(), second = FakeRunner();
+      final asked = <String>[];
+      final agent = agentFor(
+        [
+          completion({
+            'tool_calls': [
+              for (final id in ['T1', 'T2', 'T3'])
+                toolCall(id, 'run_command',
+                    {'session_id': id, 'command': 'systemctl restart nginx'}),
+            ],
+          }),
+          completion({'content': 'ok'}),
+        ],
+        requests,
+        maxCommands: 2,
+        targets: [
+          session('T1', runner: first),
+          session('T2', runner: second),
+          session('T3', runner: second),
+        ],
+        approve: (step) async {
+          asked.add(step.targetId);
+          return step.targetId == 'T2';
+        },
+      );
+
+      final reply = await runAgent(agent);
+
+      expect(asked, ['T1', 'T2']);
+      expect(first.commands, isEmpty);
+      expect(second.commands, ['systemctl restart nginx']);
+      expect(reply.steps.first.status, AiAgentStepStatus.denied);
+      expect(toolResults(requests.last).last,
+          allOf(startsWith('[T3]'), contains('limit')));
+      expect(requests.last['tool_choice'], 'none');
+    });
+
+    test(
+        'route stays fixed during approval and failures keep transport details local',
+        () async {
+      final requests = <Map<String, dynamic>>[];
+      final original = FakeRunner((_) => throw StateError('local-hostname-T1'));
+      final replacement = FakeRunner();
+      final selected = [session('T1', runner: original)];
+      final agent = agentFor(
+        [
+          completion({
+            'tool_calls': [
+              toolCall(
+                  'a', 'run_command', {'session_id': 'T1', 'command': 'ls'}),
+              toolCall('b', 'read_terminal', {'session_id': 'T1'}),
+            ],
+          }),
+          completion({'content': 'ok'}),
+        ],
+        requests,
+        mode: AiApprovalMode.confirm,
+        targets: selected,
+        approve: (step) async {
+          selected[0] =
+              session('T1', runner: replacement, read: () => 'replacement');
+          return true;
+        },
+      );
+
+      final reply = await runAgent(agent);
+
+      expect(original.commands, ['ls']);
+      expect(replacement.commands, isEmpty);
+      expect(reply.steps.single.status, AiAgentStepStatus.failed);
+      expect(toolResults(requests.last).last, '[T1] screen T1 [REDACTED]');
+      expect(jsonEncode(requests), isNot(contains('local-hostname-T1')));
+    });
+
+    test('cancelling approval stops the whole batch', () async {
+      final token = AiCancellation();
+      final runner = FakeRunner();
+      final agent = agentFor(
+        [
+          completion({
+            'tool_calls': [
+              for (final id in ['T1', 'T2'])
+                toolCall(
+                    id, 'run_command', {'session_id': id, 'command': 'ls'}),
+            ],
+          }),
+        ],
+        [],
+        mode: AiApprovalMode.confirm,
+        targets: [
+          session('T1', runner: runner),
+          session('T2', runner: runner),
+        ],
+        approve: (step) async {
+          token.cancel();
+          return true;
+        },
+      );
+
+      await expectLater(
+          runAgent(agent, cancellation: token), throwsA(isA<AiCancelled>()));
+
+      expect(agent.steps.single.status, AiAgentStepStatus.blocked);
+      expect(runner.commands, isEmpty);
+    });
+
+    test('suggestion mode ignores unsolicited tools', () async {
+      final requests = <Map<String, dynamic>>[];
+      final runner = FakeRunner();
+      final agent = agentFor(
+          [
+            completion({
+              'content': 'suggestion',
+              'tool_calls': [
+                toolCall(
+                    'a', 'run_command', {'session_id': 'T1', 'command': 'ls'}),
+              ],
+            }),
+          ],
+          requests,
+          mode: AiApprovalMode.suggest,
+          targets: [session('T1', runner: runner)]);
+
+      expect((await runAgent(agent)).content, 'suggestion');
+      expect(requests.single, isNot(contains('tools')));
+      expect(runner.commands, isEmpty);
+    });
+
+    test('single terminal rejects stale aliases for both tools', () async {
+      final requests = <Map<String, dynamic>>[];
+      final runner = FakeRunner();
+      final agent = agentFor([
+        completion({
+          'tool_calls': [
+            toolCall('a', 'read_terminal', {'session_id': 'T2'}),
+            toolCall('b', 'run_command', {'session_id': 'T1', 'command': 'ls'}),
+          ],
+        }),
+        completion({'content': 'ok'}),
+      ], requests, runner: runner, terminal: 'local-fallback');
+
+      await runAgent(agent);
+
+      expect(
+          jsonEncode(requests.first['tools']), isNot(contains('session_id')));
+      expect(runner.commands, isEmpty);
+      expect(
+          toolResults(requests.last), everyElement(contains('No session_id')));
     });
   });
 
@@ -598,9 +977,35 @@ void main() {
       );
       final step = restored.messages.single.steps.single;
       expect(step.command, 'df -h');
+      expect(step.targetId, isEmpty);
+      expect(step.targetLabel, isEmpty);
       expect(step.exitCode, 0);
       expect(step.risk, CommandRisk.readOnly);
       expect(message.toApiMessage()['content'], contains('`df -h` (exit 0)'));
+    });
+
+    test('history retains labels locally but sends only safe aliases', () {
+      final original = AiAgentStep(
+        command: 'df -h',
+        targetId: 'T2',
+        targetLabel: 'local-label',
+        output: 'local-output',
+      );
+      final restored = AiAgentStep.fromJson(original.toJson());
+      expect(restored.targetId, 'T2');
+      expect(restored.targetLabel, 'local-label');
+
+      final message = AiChatMessage(
+        role: AiChatRole.assistant,
+        content: 'ok',
+        steps: [
+          restored.copyWith(filter: (text) => text),
+          AiAgentStep(command: 'ls', targetId: 'local-host'),
+        ],
+      );
+      final history = message.toApiMessage()['content'];
+      expect(history, contains('[T2] `df -h`'));
+      expect(history, isNot(contains('local-')));
     });
   });
 }

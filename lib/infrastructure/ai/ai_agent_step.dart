@@ -62,10 +62,16 @@ enum AiAgentStepStatus {
   failed,
 }
 
+/// Only locally assigned aliases may identify terminals in model requests.
+final _sessionAlias = RegExp(r'^T[1-9][0-9]*$');
+bool isAiSessionAlias(String value) => _sessionAlias.hasMatch(value);
+
 /// One command Catty ran (or tried to run) during a reply.
 class AiAgentStep {
   AiAgentStep({
     required this.command,
+    this.targetId = '',
+    this.targetLabel = '',
     this.reason = '',
     this.risk = CommandRisk.change,
     this.status = AiAgentStepStatus.running,
@@ -75,6 +81,8 @@ class AiAgentStep {
 
   factory AiAgentStep.fromJson(Map<String, dynamic> json) => AiAgentStep(
         command: json['command']?.toString() ?? '',
+        targetId: json['targetId']?.toString() ?? '',
+        targetLabel: json['targetLabel']?.toString() ?? '',
         reason: json['reason']?.toString() ?? '',
         risk: CommandRisk.values.firstWhere(
           (risk) => risk.name == json['risk'],
@@ -92,6 +100,10 @@ class AiAgentStep {
   static const maxStoredOutput = 4000;
 
   final String command;
+  final String targetId;
+
+  /// Local display only. Never include this in model history.
+  final String targetLabel;
   final String reason;
   final CommandRisk risk;
   AiAgentStepStatus status;
@@ -117,6 +129,8 @@ class AiAgentStep {
 
   AiAgentStep copyWith({String Function(String)? filter}) => AiAgentStep(
         command: filter == null ? command : filter(command),
+        targetId: targetId,
+        targetLabel: targetLabel,
         reason: filter == null ? reason : filter(reason),
         risk: risk,
         status: status,
@@ -126,6 +140,8 @@ class AiAgentStep {
 
   Map<String, dynamic> toJson() => {
         'command': command,
+        if (targetId.isNotEmpty) 'targetId': targetId,
+        if (targetLabel.isNotEmpty) 'targetLabel': targetLabel,
         if (reason.isNotEmpty) 'reason': reason,
         'risk': risk.name,
         'status': status.name,

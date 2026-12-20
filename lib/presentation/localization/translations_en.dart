@@ -1,4 +1,22 @@
 const englishTranslations = <String, String>{
+  '选择终端': 'Select terminals',
+  '所选终端沿用当前权限。关闭面板后，分组和多会话记录会清除。':
+      'Selected terminals use the current permissions. Closing this panel clears the group and its chat history.',
+  '提问时会将所选终端的近期输出发送给 AI。':
+      'When you ask a question, recent output from the selected terminals is sent to AI.',
+  '终端输出上传已关闭。开启后会将所选终端的近期输出发送给 AI。':
+      'Terminal sharing is off. Turning it on sends recent output from the selected terminals to AI.',
+  '当前终端': 'Current terminal',
+  '仅查看输出': 'Output only',
+  '已断开': 'Disconnected',
+  '多会话': 'Multiple terminals',
+  '分组中的终端已断开，请重新选择终端':
+      'A selected terminal disconnected. Select terminals again.',
+  '当前分组的对话记录将被清空。': 'This group’s conversation will be cleared.',
+  '用 T1、T2 指定终端…': 'Use T1 or T2 to specify a terminal…',
+  '选择目标终端': 'Choose target terminal',
+  '没有可执行命令的终端': 'No terminal available for commands',
+  '当前分组未保存到本机': 'Group history is temporary',
   '文件来源或目录已变化，请重新选择': 'The file source or folder changed. Select it again.',
   '剪贴板中没有可粘贴的文本': 'No text available to paste',
   '切到后台后，Catty 回答完成、出错或等你确认命令时优先通过灵动岛提醒。灵动岛无法更新时，改发系统通知。':
@@ -834,16 +852,16 @@ const englishReplacements = <(String, String)>[
   ('使用 AI Agent 前请了解风险', 'Before using AI Agent'),
   ('了解了', 'I understand'),
   (
-    'AI 可能生成错误或危险命令，造成数据丢失、服务中断或安全问题。执行前请检查完整命令并做好备份。命令会发送到当前终端，请确认终端处于可输入命令的状态。',
-    'AI may generate incorrect or dangerous commands that cause data loss, outages or security problems. Review the full command and back up your data. Commands are sent to the current terminal; ensure it is ready for input.'
+    'AI 可能生成错误或危险命令，造成数据丢失、服务中断或安全问题。执行前请检查完整命令并做好备份。命令会发送到所选终端，请核对目标和执行权限。',
+    'AI may generate incorrect or dangerous commands that cause data loss, outages or security problems. Review the full command and back up your data. Commands go to the selected terminals. Check the target and permissions.'
   ),
   (
     '对话会发送给你配置的 AI 服务商；开启终端输出上传后，近期终端内容也会被发送。脱敏无法保证移除所有敏感信息，请勿上传密码、密钥或隐私数据。',
     'Conversations are sent to your configured AI provider. Enabling terminal sharing also sends recent output. Redaction cannot remove all secrets. Do not upload passwords, keys or private data.'
   ),
   (
-    '命令将在当前终端执行，输出保留在终端。请确认当前没有其他程序正在等待输入，并检查多行命令。',
-    'Commands run in the current terminal and output stays there. Ensure no other program is awaiting input and review multiline commands.'
+    '命令将在所选终端执行，输出保留在终端。请确认当前没有其他程序正在等待输入，并检查多行命令。',
+    'Commands run in the selected terminal and output stays there. Ensure no other program is awaiting input and review multiline commands.'
   ),
   ('读取终端并分析', 'Read terminal and analyze'),
   (

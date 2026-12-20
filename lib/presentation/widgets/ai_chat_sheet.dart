@@ -7,10 +7,12 @@ import '../../domain/models/host.dart';
 import '../../domain/models/settings.dart';
 import '../../infrastructure/ai/ai_agent.dart';
 import '../../infrastructure/ai/ai_service.dart';
+import '../../infrastructure/ai/ai_terminal_group.dart';
 import '../../infrastructure/ai/ai_workspace.dart';
 import '../localization/localized_widgets.dart';
 import 'ai_approval.dart';
 import 'ai_markdown.dart';
+import 'ai_session_picker.dart';
 
 class AiChatSheet extends StatefulWidget {
   const AiChatSheet({
@@ -35,6 +37,8 @@ class AiChatSheet extends StatefulWidget {
     this.initialProfileId,
     this.initialProfileModel,
     this.commandRunner,
+    this.availableSessions,
+    this.onTargetCommand,
     this.onApprovalModeChanged,
     this.onBackgroundAlert,
   });
@@ -63,6 +67,9 @@ class AiChatSheet extends StatefulWidget {
   /// connections that cannot open a separate channel (e.g. Telnet): Catty
   /// then only suggests commands.
   final AgentCommandRunner? commandRunner;
+  final List<AiSessionTarget> Function()? availableSessions;
+  final void Function(AiSessionTarget target, String text, bool execute)?
+      onTargetCommand;
   final Future<void> Function(String mode)? onApprovalModeChanged;
 
   /// Catty's state for the Dynamic Island: `running`, `approval` (waits for
@@ -102,26 +109,91 @@ class _AiChatSheetState extends State<AiChatSheet> {
   Completer<bool>? _approvalDecision;
 
   /// Catty runs commands itself (instead of only suggesting them).
-  bool get _agentMode =>
-      widget.commandRunner != null && _approval != AiApprovalMode.suggest;
+  bool get _agentMode => _runner != null && _approval != AiApprovalMode.suggest;
 
   AppSettings get _settings =>
       (_profile?.apply(widget.settings) ?? widget.settings)
           .copyWith(aiReasoningEffort: _selectedReasoningEffort);
   String get _apiKey => _profile?.apiKey ?? widget.apiKey;
-  String _filter(String text) => _redact || _hideIdentity
-      ? redactAiText(text,
-          redactSecrets: _redact,
-          identities: _hideIdentity
-              ? [widget.host.hostname, widget.host.username, widget.host.label]
-              : [])
-      : text;
-  String get _context => _includeContext
-      ? _filter(_contextOverride ?? widget.terminalContext())
-      : '';
-  String get _sharedHost => _hideIdentity
-      ? 'Current authenticated SSH server (identity hidden)'
-      : _hostSummary;
+  // Group output belongs to this panel only. Keep the original conversation
+  // intact and give each exact set of terminals its own in-memory history.
+  AiTerminalGroup? _group;
+  final _panelHistory = <String, AiConversation>{};
+
+  AgentCommandRunner? get _runner => _group == null
+      ? widget.commandRunner
+      : _group!.members
+          .map((s) => s.runner)
+          .whereType<AgentCommandRunner>()
+          .firstOrNull;
+
+  Future<void> _pickSessions() async {
+    if (_sending || _commandReview) return;
+    final available = widget.availableSessions?.call();
+    if (available == null || available.isEmpty) return;
+    final picked = await pickAiSessions(
+      context,
+      available: available,
+      selected: _group?.members ?? [available.first],
+      mode: _approval,
+      uploadsEnabled: _includeContext,
+    );
+    if (!mounted || picked == null || _sending) return;
+    final next = picked.length < 2 ? null : AiTerminalGroup(picked);
+    if (next?.key == _group?.key) return;
+    final previous = _group?.key ?? '';
+    final saved =
+        AiConversation(messages: List.of(_messages), summary: _summary);
+    _panelHistory[previous] = saved;
+    // Joining additional terminals continues the current conversation.
+    // Removing terminals restores the matching conversation, never forwarding
+    // excluded terminals' output or model responses to a new group.
+    final expanding =
+        next != null && (_group?.members.every(next.members.contains) ?? true);
+    final conversation = _panelHistory[next?.key ?? ''] ??
+        (expanding ? saved : _panelHistory['']!);
+    setState(() {
+      _group = next;
+      _contextOverride = null;
+      _error = null;
+      _messages
+        ..clear()
+        ..addAll(conversation.messages);
+      _summary = conversation.summary;
+    });
+    _scrollToBottom();
+  }
+
+  String _filter(String text) {
+    final group = _group;
+    if (group != null) {
+      return group.filter(text, hideIdentity: _hideIdentity, redact: _redact);
+    }
+    return _redact || _hideIdentity
+        ? redactAiText(text,
+            redactSecrets: _redact,
+            identities: _hideIdentity
+                ? [
+                    widget.host.hostname,
+                    widget.host.username,
+                    widget.host.label
+                  ]
+                : [])
+        : text;
+  }
+
+  String get _context {
+    if (!_includeContext) return '';
+    if (_contextOverride != null) return _filter(_contextOverride!);
+    return _group?.snapshot(_filter) ?? _filter(widget.terminalContext());
+  }
+
+  String get _sharedHost =>
+      _group?.describe(_hideIdentity) ??
+      (_hideIdentity
+          ? 'Current authenticated SSH server (identity hidden)'
+          : _hostSummary);
+
   List<AiChatMessage> _filteredHistory(List<AiChatMessage> messages) => messages
       .map((m) => AiChatMessage(
           role: m.role,
@@ -156,8 +228,9 @@ class _AiChatSheetState extends State<AiChatSheet> {
     _remember = widget.rememberHistory;
   }
 
-  String get _endpoint =>
-      '${widget.host.username}@${widget.host.hostname}:${widget.host.port}';
+  String _address(HostProfile host) =>
+      '${host.username}@${host.hostname}:${host.port}';
+  String get _endpoint => _address(widget.host);
 
   String get _modelTooltip {
     final action = localized('切换模型');
@@ -193,6 +266,10 @@ class _AiChatSheetState extends State<AiChatSheet> {
       setState(() => _error = '单条消息过长，请缩短到 32000 字符以内');
       return;
     }
+    if (_group?.connected == false) {
+      setState(() => _error = '分组中的终端已断开，请重新选择终端');
+      return;
+    }
     final token = AiCancellation();
     _operation = token;
     setState(() {
@@ -204,6 +281,11 @@ class _AiChatSheetState extends State<AiChatSheet> {
     try {
       await _compact(token);
       token.check();
+      if (_group?.connected == false) {
+        setState(() => _error = '分组中的终端已断开，请重新选择终端');
+        return;
+      }
+      final snapshot = includeContext ? _context : '';
       final history = _filteredHistory(_messages);
       setState(() {
         _appendMessage(AiChatMessage(role: AiChatRole.user, content: prompt));
@@ -220,7 +302,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
             settings: _settings,
             apiKey: _apiKey,
             hostSummary: _sharedHost,
-            terminalContext: includeContext ? _context : '',
+            terminalContext: snapshot,
             model: _selectedModel,
             summary: _filter(_summary),
             jsonMode: _profile?.jsonMode ?? false,
@@ -236,13 +318,14 @@ class _AiChatSheetState extends State<AiChatSheet> {
               });
             },
           );
-      final runner = widget.commandRunner;
+      final runner = _runner;
       final AiChatMessage reply;
       if (runner != null && _agentMode) {
         reply = await _runAgent(
           runner: runner,
           prompt: prompt,
           history: history,
+          snapshot: snapshot,
           includeContext: includeContext,
           token: token,
           fallback: suggest,
@@ -289,6 +372,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
     required AgentCommandRunner runner,
     required String prompt,
     required List<AiChatMessage> history,
+    required String snapshot,
     required bool includeContext,
     required AiCancellation token,
     required Future<AiChatMessage> Function() fallback,
@@ -297,6 +381,11 @@ class _AiChatSheetState extends State<AiChatSheet> {
       service: widget.service,
       runner: runner,
       mode: _approval,
+      targets: _group?.tools(
+              shareScreens: includeContext &&
+                  _includeContext &&
+                  _contextOverride == null) ??
+          const [],
       approve: (step) => _askApproval(step, token),
       onSteps: (steps) {
         if (!mounted || token.isCancelled) return;
@@ -305,14 +394,16 @@ class _AiChatSheetState extends State<AiChatSheet> {
         final last = steps.isEmpty ? null : steps.last;
         if (last != null &&
             last.status == AiAgentStepStatus.running &&
-            last.command != _reportedCommand) {
-          _reportedCommand = last.command;
+            _stepPreview(last) != _reportedCommand) {
+          _reportedCommand = _stepPreview(last);
           final running = localized('Catty 正在执行命令');
-          widget.onBackgroundAlert?.call('running', running, last.command);
+          widget.onBackgroundAlert
+              ?.call('running', running, _stepPreview(last));
         }
       },
-      readTerminal: () =>
-          _includeContext ? (_contextOverride ?? widget.terminalContext()) : '',
+      readTerminal: () => includeContext && _includeContext
+          ? (_contextOverride ?? widget.terminalContext())
+          : '',
       filter: _filter,
     );
     setState(() {
@@ -328,7 +419,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
         model: _selectedModel,
         hostSummary: _sharedHost,
         summary: _filter(_summary),
-        terminalContext: includeContext ? _context : '',
+        terminalContext: snapshot,
         supportsReasoning: _profile?.reasoning ?? true,
         cancellation: token,
       );
@@ -359,6 +450,10 @@ class _AiChatSheetState extends State<AiChatSheet> {
     }
   }
 
+  String _stepPreview(AiAgentStep step) => step.targetId.isEmpty
+      ? step.command
+      : '[${step.targetId}] ${step.command}';
+
   Future<bool> _askApproval(AiAgentStep step, AiCancellation token) async {
     if (!mounted || token.isCancelled) return false;
     final decision = Completer<bool>();
@@ -370,7 +465,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
     final title = step.risk == CommandRisk.dangerous
         ? localized('Catty 等你确认高危命令')
         : localized('Catty 等你确认命令');
-    widget.onBackgroundAlert?.call('approval', title, step.command);
+    widget.onBackgroundAlert?.call('approval', title, _stepPreview(step));
     final allowed = await Future.any([
       decision.future,
       token.whenCancelled.then((_) => false),
@@ -435,6 +530,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
   }
 
   void _notifyMessagesChanged() {
+    if (_group != null) return;
     widget.onMessagesChanged(List<AiChatMessage>.unmodifiable(_messages));
     final workspace = widget.workspace;
     if (workspace != null && _remember) {
@@ -542,7 +638,8 @@ class _AiChatSheetState extends State<AiChatSheet> {
           context: context,
           builder: (context) => AlertDialog(
             title: const LText('开始新对话？'),
-            content: const LText('当前终端的 AI 对话记录将被清空。'),
+            content:
+                LText(_group == null ? '当前终端的 AI 对话记录将被清空。' : '当前分组的对话记录将被清空。'),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(context, false),
@@ -559,6 +656,8 @@ class _AiChatSheetState extends State<AiChatSheet> {
     if (!clear || !mounted) return;
     setState(() {
       _messages.clear();
+      _contextOverride = null;
+      _panelHistory.remove(_group?.key ?? '');
       _summary = '';
       _error = null;
     });
@@ -590,6 +689,35 @@ class _AiChatSheetState extends State<AiChatSheet> {
       setState(() => _error = '多行或控制字符命令请先复制并检查，再手动粘贴到终端');
       return;
     }
+    // Suggested text has no verified tool target. Require a destination
+    // even when just pasting a suggestion into a group.
+    AiSessionTarget? destination;
+    if (_group case final group?) {
+      final targets = group.members
+          .where((target) => target.runner != null && target.isConnected())
+          .toList();
+      if (targets.isEmpty || widget.onTargetCommand == null) {
+        setState(() => _error = '没有可执行命令的终端');
+        return;
+      }
+      destination = await showDialog<AiSessionTarget>(
+        context: context,
+        builder: (context) => SimpleDialog(
+          title: const LText('选择目标终端'),
+          children: [
+            for (final target in targets)
+              ListTile(
+                key: ValueKey('ai-command-target-${target.alias}'),
+                title: Text('${target.alias} · ${target.label}'),
+                subtitle: Text(_address(target.host)),
+                onTap: () => Navigator.pop(context, target),
+              ),
+          ],
+        ),
+      );
+      if (!mounted || destination == null) return;
+    }
+    final host = destination?.host ?? widget.host;
     if (execute) {
       final confirmed = await showDialog<bool>(
             context: context,
@@ -600,11 +728,11 @@ class _AiChatSheetState extends State<AiChatSheet> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  LText('${localized('命令将发送到')} $_endpoint'),
+                  Text('${localized('命令将发送到')} ${_address(host)}'),
                   const SizedBox(height: 12),
                   _CommandCode(command: command),
                   const SizedBox(height: 12),
-                  const LText('命令将在当前终端执行，输出保留在终端。请确认当前没有其他程序正在等待输入，并检查多行命令。'),
+                  const LText('命令将在所选终端执行，输出保留在终端。请确认当前没有其他程序正在等待输入，并检查多行命令。'),
                 ],
               )),
               actions: [
@@ -623,13 +751,21 @@ class _AiChatSheetState extends State<AiChatSheet> {
       if (!confirmed || !mounted) return;
     }
     try {
-      await widget.onCommand(command, execute);
+      if (destination != null) {
+        if (!destination.isConnected()) {
+          setState(() => _error = '分组中的终端已断开，请重新选择终端');
+          return;
+        }
+        widget.onTargetCommand!(destination, command, execute);
+      } else {
+        await widget.onCommand(command, execute);
+      }
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
             '${localized(execute ? '命令已发送到' : '命令已粘贴到')} '
-            '${widget.host.label}',
+            '${host.label}',
           ),
         ),
       );
@@ -665,7 +801,8 @@ class _AiChatSheetState extends State<AiChatSheet> {
                             setState(() => _redact = v);
                             update(() {});
                           }),
-                      if (widget.workspace != null)
+                      if (_group != null) const LText('当前分组未保存到本机'),
+                      if (widget.workspace != null && _group == null)
                         SwitchListTile(
                             contentPadding: EdgeInsets.zero,
                             title: const LText('在本机保存聊天历史'),
@@ -781,136 +918,219 @@ class _AiChatSheetState extends State<AiChatSheet> {
         color: colors.surface,
         child: SafeArea(
           top: false,
-          child: Column(
-            children: [
-              GestureDetector(
-                key: const ValueKey('ai-resize-handle'),
-                behavior: HitTestBehavior.opaque,
-                onVerticalDragUpdate: widget.onResize,
-                child: Column(children: [
-                  const SizedBox(height: 8),
-                  Container(
-                      width: 38,
-                      height: 4,
-                      decoration: BoxDecoration(
-                          color: colors.onSurfaceVariant.withValues(alpha: .35),
-                          borderRadius: BorderRadius.circular(99))),
-                  _buildHeader(context),
-                ]),
-              ),
-              const Divider(height: 1),
-              Expanded(
-                child: _messages.isEmpty
-                    ? _buildEmptyState(context)
-                    : ListView.builder(
-                        key: const ValueKey('ai-chat-message-list'),
-                        controller: _scroll,
-                        reverse: true,
-                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 20),
-                        itemCount: _messages.length + (_sending ? 1 : 0),
-                        itemBuilder: (context, index) {
-                          if (_sending && index == 0) {
-                            if (_agentRunning) {
-                              return _AgentRunBubble(
-                                steps: _liveSteps,
-                                awaiting: _awaitingStep,
-                                onDecision: _decide,
-                              );
-                            }
-                            return _partial.isEmpty
-                                ? const _ThinkingBubble()
-                                : _MessageBubble(
-                                    message: AiChatMessage(
-                                        role: AiChatRole.assistant,
-                                        content: _partial));
-                          }
-                          final offset = _sending ? index - 1 : index;
-                          final message =
-                              _messages[_messages.length - 1 - offset];
-                          return _MessageBubble(
-                            message: message,
-                            onPaste: message.command == null
-                                ? null
-                                : () => _handleCommand(message.command!, false),
-                            onExecute: message.command == null
-                                ? null
-                                : () => _handleCommand(message.command!, true),
-                          );
-                        },
-                      ),
-              ),
-              if (_error != null)
-                Container(
-                  key: const ValueKey('ai-chat-error'),
-                  width: double.infinity,
-                  margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  decoration: BoxDecoration(
-                    color: colors.errorContainer,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Icons.error_outline, color: colors.onErrorContainer),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: LText(
-                          _error!,
-                          style: TextStyle(color: colors.onErrorContainer),
+          child: LayoutBuilder(builder: (context, constraints) {
+            final compact = constraints.maxHeight < 360;
+            final collapseOptions =
+                constraints.maxHeight < 248 || (compact && _error != null);
+            return Column(
+              children: [
+                GestureDetector(
+                  key: const ValueKey('ai-resize-handle'),
+                  behavior: HitTestBehavior.opaque,
+                  onVerticalDragUpdate: widget.onResize,
+                  child: Column(children: [
+                    const SizedBox(height: 8),
+                    Container(
+                        width: 38,
+                        height: 4,
+                        decoration: BoxDecoration(
+                            color:
+                                colors.onSurfaceVariant.withValues(alpha: .35),
+                            borderRadius: BorderRadius.circular(99))),
+                    _buildHeader(context, compact),
+                    if (_group case final group? when !compact)
+                      SizedBox(
+                        height: 38,
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                          itemCount: group.members.length,
+                          separatorBuilder: (_, __) => const SizedBox(width: 8),
+                          itemBuilder: (context, index) {
+                            final member = group.members[index];
+                            return Material(
+                              color: colors.secondaryContainer,
+                              borderRadius: BorderRadius.circular(10),
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(10),
+                                onTap: _sending ? null : _pickSessions,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 10),
+                                  child: Center(
+                                      child: Text(
+                                    '${member.alias} · ${member.label}',
+                                    maxLines: 1,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelMedium
+                                        ?.copyWith(
+                                            color: colors.onSecondaryContainer),
+                                  )),
+                                ),
+                              ),
+                            );
+                          },
                         ),
                       ),
-                      IconButton(
-                        tooltip: localized('关闭'),
-                        visualDensity: VisualDensity.compact,
-                        onPressed: () => setState(() => _error = null),
-                        icon: const Icon(Icons.close, size: 18),
-                      ),
-                    ],
-                  ),
+                  ]),
                 ),
-              _buildComposer(context),
-            ],
-          ),
+                const Divider(height: 1),
+                Expanded(
+                  child: _messages.isEmpty
+                      ? _buildEmptyState(context)
+                      : ListView.builder(
+                          key: const ValueKey('ai-chat-message-list'),
+                          controller: _scroll,
+                          reverse: true,
+                          padding: const EdgeInsets.fromLTRB(16, 16, 16, 20),
+                          itemCount: _messages.length + (_sending ? 1 : 0),
+                          itemBuilder: (context, index) {
+                            if (_sending && index == 0) {
+                              if (_agentRunning) {
+                                return _AgentRunBubble(
+                                  steps: _liveSteps,
+                                  awaiting: _awaitingStep,
+                                  onDecision: _decide,
+                                );
+                              }
+                              return _partial.isEmpty
+                                  ? const _ThinkingBubble()
+                                  : _MessageBubble(
+                                      message: AiChatMessage(
+                                          role: AiChatRole.assistant,
+                                          content: _partial));
+                            }
+                            final offset = _sending ? index - 1 : index;
+                            final message =
+                                _messages[_messages.length - 1 - offset];
+                            return _MessageBubble(
+                              message: message,
+                              onPaste: message.command == null
+                                  ? null
+                                  : () =>
+                                      _handleCommand(message.command!, false),
+                              onExecute: message.command == null
+                                  ? null
+                                  : () =>
+                                      _handleCommand(message.command!, true),
+                            );
+                          },
+                        ),
+                ),
+                if (_error != null)
+                  Container(
+                    key: const ValueKey('ai-chat-error'),
+                    width: double.infinity,
+                    margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: colors.errorContainer,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.error_outline,
+                            color: colors.onErrorContainer),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: ConstrainedBox(
+                            constraints:
+                                BoxConstraints(maxHeight: compact ? 42 : 88),
+                            child: SingleChildScrollView(
+                              child: LText(
+                                _error!,
+                                style:
+                                    TextStyle(color: colors.onErrorContainer),
+                              ),
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: localized('关闭'),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => setState(() => _error = null),
+                          icon: const Icon(Icons.close, size: 18),
+                        ),
+                      ],
+                    ),
+                  ),
+                _buildComposer(context,
+                    compact: compact, collapseOptions: collapseOptions),
+              ],
+            );
+          }),
         ),
       ),
     );
   }
 
-  Widget _buildHeader(BuildContext context) => Padding(
-        padding: const EdgeInsets.fromLTRB(16, 8, 8, 10),
+  Widget _buildHeader(BuildContext context, bool compact) => Padding(
+        padding: compact
+            ? const EdgeInsets.symmetric(horizontal: 8)
+            : const EdgeInsets.fromLTRB(16, 8, 8, 10),
         child: Row(
           children: [
-            CircleAvatar(
-              backgroundColor: Theme.of(context).colorScheme.primaryContainer,
-              child: Icon(
-                Icons.auto_awesome,
-                color: Theme.of(context).colorScheme.onPrimaryContainer,
+            if (!compact)
+              CircleAvatar(
+                backgroundColor: Theme.of(context).colorScheme.primaryContainer,
+                child: Icon(
+                  Icons.auto_awesome,
+                  color: Theme.of(context).colorScheme.onPrimaryContainer,
+                ),
               ),
-            ),
-            const SizedBox(width: 12),
+            if (!compact) const SizedBox(width: 12),
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  LText(
-                    'Catty Agent',
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  Text(
-                    '${widget.host.label} · $_endpoint',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                ],
+              child: InkWell(
+                key: const ValueKey('ai-sessions-picker'),
+                borderRadius: BorderRadius.circular(8),
+                onTap: widget.availableSessions == null || _sending
+                    ? null
+                    : _pickSessions,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            _group == null
+                                ? 'Catty Agent'
+                                : 'Catty · ${_group!.members.length}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                        ),
+                        if (widget.availableSessions != null)
+                          Icon(Icons.expand_more,
+                              size: 19, semanticLabel: localized('选择终端')),
+                      ],
+                    ),
+                    Text(
+                      _group == null
+                          ? '${widget.host.label} · $_endpoint'
+                          : compact
+                              ? _group!.members
+                                  .map((m) => '${m.alias} ${m.label}')
+                                  .join(' · ')
+                              : localized('多会话'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
               ),
             ),
             PopupMenuButton<String>(
               tooltip: localized('服务商与预览'),
               enabled: !_sending,
               onSelected: (id) {
-                if (id == 'privacy') {
+                if (id == 'sessions') {
+                  _pickSessions();
+                } else if (id == 'privacy') {
                   _privacy();
                 } else if (id == 'analyze') {
                   _analyzeTerminal();
@@ -921,6 +1141,11 @@ class _AiChatSheetState extends State<AiChatSheet> {
                 }
               },
               itemBuilder: (_) => [
+                if (widget.availableSessions != null)
+                  const PopupMenuItem(
+                    value: 'sessions',
+                    child: LText('选择终端'),
+                  ),
                 const PopupMenuItem(value: 'privacy', child: LText('隐私与上下文')),
                 const PopupMenuItem(value: 'analyze', child: LText('读取终端并分析')),
                 const PopupMenuItem(
@@ -981,7 +1206,9 @@ class _AiChatSheetState extends State<AiChatSheet> {
           const SizedBox(height: 8),
           LText(
             _includeContext
-                ? '每次提问会将当前终端的近期输出发送给已配置的 AI 服务。'
+                ? (_group == null
+                    ? '每次提问会将当前终端的近期输出发送给已配置的 AI 服务。'
+                    : '提问时会将所选终端的近期输出发送给 AI。')
                 : '终端输出上传已关闭，可通过输入框上方的按钮开启。',
             textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.bodySmall,
@@ -1007,7 +1234,9 @@ class _AiChatSheetState extends State<AiChatSheet> {
         ],
       );
 
-  Widget _buildComposer(BuildContext context) => Container(
+  Widget _buildComposer(BuildContext context,
+          {required bool compact, required bool collapseOptions}) =>
+      Container(
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
         decoration: BoxDecoration(
           color: Theme.of(context).colorScheme.surface,
@@ -1018,20 +1247,23 @@ class _AiChatSheetState extends State<AiChatSheet> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Row(
-              children: [
-                Expanded(child: _buildModelSelector(context)),
-                const SizedBox(width: 8),
-                Expanded(child: _buildReasoningSelector(context)),
-                const SizedBox(width: 8),
-                Expanded(child: _buildUploadSelector(context)),
-              ],
+            Visibility(
+              visible: !collapseOptions,
+              child: Row(
+                children: [
+                  Expanded(child: _buildModelSelector(context)),
+                  const SizedBox(width: 8),
+                  Expanded(child: _buildReasoningSelector(context)),
+                  const SizedBox(width: 8),
+                  Expanded(child: _buildUploadSelector(context)),
+                ],
+              ),
             ),
-            const SizedBox(height: 8),
+            SizedBox(height: collapseOptions ? 0 : 8),
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                if (widget.commandRunner != null) ...[
+                if (_runner != null) ...[
                   _buildApprovalSelector(context),
                   const SizedBox(width: 8),
                 ],
@@ -1041,10 +1273,11 @@ class _AiChatSheetState extends State<AiChatSheet> {
                     controller: _input,
                     enabled: !_sending,
                     minLines: 1,
-                    maxLines: 4,
+                    maxLines: compact ? 2 : 4,
                     textInputAction: TextInputAction.newline,
                     decoration: LInputDecoration(
-                      hintText: '向 Catty 询问当前服务器…',
+                      hintText:
+                          _group == null ? '向 Catty 询问当前服务器…' : '用 T1、T2 指定终端…',
                       filled: true,
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(16),
@@ -1124,7 +1357,10 @@ class _AiChatSheetState extends State<AiChatSheet> {
         enabled: !_sending,
         onSelected: (value) async {
           final previous = _includeContext;
-          setState(() => _includeContext = value);
+          setState(() {
+            _includeContext = value;
+            if (!value) _contextOverride = null;
+          });
           try {
             await widget.onTerminalContextChanged?.call(value);
           } catch (error) {
@@ -1149,7 +1385,13 @@ class _AiChatSheetState extends State<AiChatSheet> {
   Future<void> _analyzeTerminal() async {
     if (_sending) return;
     // Capture once, preview exactly that snapshot, and never infer exit status.
-    final snapshot = _filter(widget.terminalContext());
+    if (_group != null && (!_includeContext || !_group!.connected)) {
+      setState(
+          () => _error = !_includeContext ? '终端输出上传已关闭' : '分组中的终端已断开，请重新选择终端');
+      return;
+    }
+    final snapshot =
+        _group == null ? _filter(widget.terminalContext()) : _context;
     final share = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
@@ -1597,11 +1839,26 @@ class _AgentStepTileState extends State<_AgentStepTile> {
                   ),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: Text(
-                      step.command,
-                      maxLines: open ? null : 1,
-                      overflow: open ? null : TextOverflow.ellipsis,
-                      style: mono,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (step.targetId.isNotEmpty)
+                          Text(
+                            '${step.targetId} · ${step.targetLabel}',
+                            style: Theme.of(context)
+                                .textTheme
+                                .labelMedium
+                                ?.copyWith(color: colors.primary),
+                            maxLines: open ? null : 1,
+                            overflow: open ? null : TextOverflow.ellipsis,
+                          ),
+                        Text(
+                          step.command,
+                          maxLines: open ? null : 1,
+                          overflow: open ? null : TextOverflow.ellipsis,
+                          style: mono,
+                        ),
+                      ],
                     ),
                   ),
                   const SizedBox(width: 6),

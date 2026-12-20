@@ -61,12 +61,16 @@ class AiChatMessage {
   /// Commands Catty ran while producing this reply (agent mode).
   final List<AiAgentStep> steps;
 
+  static String _commandLine(AiAgentStep step) {
+    final target = isAiSessionAlias(step.targetId) ? '[${step.targetId}] ' : '';
+    return '- $target`${step.command}` (${step.historyLine})';
+  }
+
   Map<String, String> toApiMessage() => {
         'role': role.name,
         'content': [
           if (steps.isNotEmpty)
-            'Commands I ran on the server for this reply:\n'
-                '${steps.map((step) => '- `${step.command}` (${step.historyLine})').join('\n')}',
+            'Command steps for this reply:\n${steps.map(_commandLine).join('\n')}',
           content,
           if (command?.isNotEmpty == true) 'Suggested command:\n$command',
         ].join('\n\n'),
@@ -163,9 +167,11 @@ class AiService {
           'role': 'system',
           'content': 'You are Catty, the conversational SSH operations assistant inside Netcatty. '
               'Reply naturally and keep context across turns. Return one JSON object with '
-              'a required "message" string and an optional "command" string. The terminal '
-              'is already connected to the target below. Commands may be pasted into '
-              'that same interactive shell after explicit confirmation, with its current '
+              'a required "message" string and an optional "command" string. The terminals '
+              'listed below are already connected. If several are listed, identify the '
+              'intended terminal by session_id in "message" for any suggested command. '
+              'Ask for clarification when the target is ambiguous. Commands may be pasted '
+              'into the chosen interactive shell after explicit confirmation, with its current '
               'directory, environment and tmux pane. Do not assume it is at a shell prompt. '
               'Use explicit paths when needed. Never generate an ssh command to reconnect to the '
               'current target and never assume port 22. Do not claim a command ran. Prefer '
@@ -179,7 +185,7 @@ class AiService {
           },
         {
           'role': 'system',
-          'content': 'Current live terminal: $hostSummary',
+          'content': 'Current terminal context: $hostSummary',
         },
         if (terminalContext.trim().isNotEmpty)
           {

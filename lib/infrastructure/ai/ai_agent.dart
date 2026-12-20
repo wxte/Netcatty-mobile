@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 
+import '../../domain/models/host.dart';
 import '../../domain/models/settings.dart';
 import 'ai_agent_step.dart';
 import 'ai_reply_parser.dart';
@@ -65,6 +66,28 @@ abstract class AgentCommandRunner {
     required Duration timeout,
     required AiCancellation cancellation,
   });
+}
+
+/// One existing terminal the user has authorized for the current request.
+/// Only [alias] identifies it to the model. [label] and [host] stay local.
+class AiSessionTarget {
+  const AiSessionTarget({
+    required this.alias,
+    required this.label,
+    required this.host,
+    required this.readTerminal,
+    required this.isConnected,
+    this.runner,
+  });
+
+  final String alias;
+  final String label;
+  final HostProfile host;
+  final String Function() readTerminal;
+  final bool Function() isConnected;
+
+  /// A terminal without an exec channel can only share its screen.
+  final AgentCommandRunner? runner;
 }
 
 /// Keeps the head and tail of a long stream.
@@ -165,6 +188,7 @@ class AiAgent {
     required this.onSteps,
     required this.readTerminal,
     required this.filter,
+    this.targets = const <AiSessionTarget>[],
     this.maxCommands = 15,
   });
 
@@ -179,6 +203,10 @@ class AiAgent {
 
   /// Redaction applied to everything sent to the model.
   final String Function(String text) filter;
+
+  /// When nonempty, these are the only routes for both tools. The default
+  /// [runner] and [readTerminal] are only used for single-terminal requests.
+  final List<AiSessionTarget> targets;
   final int maxCommands;
 
   /// Steps of the current run, also available after an error or a stop.
@@ -187,11 +215,24 @@ class AiAgent {
   static const defaultTimeout = Duration(seconds: 60);
   static const maxTimeout = Duration(seconds: 300);
 
-  static const systemPrompt =
-      'You are Catty, the autonomous SSH operations agent inside Netcatty. '
+  static const _role =
+      'You are Catty, the autonomous SSH operations agent inside Netcatty. ';
+  static const systemPrompt = '$_role'
       'You are connected to the server described below and can act on it: '
       'call run_command to execute shell commands and read their output, and '
       'read_terminal to see what the user currently sees in their terminal. '
+      '$_instructions';
+  static const _sessionPrompt = '$_role'
+      'Use only the authorized terminals listed for this request. Every '
+      'read_terminal and run_command call requires an explicit session_id. '
+      'Use read_terminal for screen output and run_command only on terminals '
+      'listed for that tool. Never open a new connection or use one terminal '
+      'to reach another. Never retry a denied command on another terminal. '
+      'If a session is unavailable, report it instead of trying a different '
+      'one. Do not assume earlier aliases still identify '
+      'the same terminals. Identify each result by alias in your answer. '
+      '$_instructions';
+  static const _instructions =
       'Work like an experienced operator: gather facts with commands, read '
       'the results, run follow-up commands, and keep going until the request '
       'is answered or the task is done; verify changes before reporting them. '
@@ -258,6 +299,38 @@ class AiAgent {
     },
   ];
 
+  /// Add a required target to each tool without changing the single-terminal
+  /// schema or advertising commands for screen-only connections.
+  static List<Map<String, Object>> _toolsFor(
+      Iterable<AiSessionTarget> sessions) {
+    final grouped = <Map<String, Object>>[];
+    for (final tool in tools) {
+      final function = tool['function'] as Map;
+      final parameters = function['parameters'] as Map;
+      final aliases = [
+        for (final target in sessions)
+          if (function['name'] == 'read_terminal' || target.runner != null)
+            target.alias,
+      ];
+      if (aliases.isEmpty) continue;
+      grouped.add({
+        ...tool,
+        'function': {
+          ...function,
+          'parameters': {
+            ...parameters,
+            'properties': {
+              ...parameters['properties'] as Map,
+              'session_id': {'type': 'string', 'enum': aliases},
+            },
+            'required': ['session_id', ...?parameters['required'] as List?],
+          },
+        },
+      });
+    }
+    return grouped;
+  }
+
   Future<AiChatMessage> run({
     required String request,
     required List<AiChatMessage> history,
@@ -270,15 +343,32 @@ class AiAgent {
     String terminalContext = '',
     bool supportsReasoning = true,
   }) async {
+    // Freeze the authorized routes before the first await. A tab change must
+    // never redirect an in-flight tool call or an outstanding approval.
+    final sessions = <String, AiSessionTarget>{};
+    for (final target in targets) {
+      if (!isAiSessionAlias(target.alias) ||
+          sessions.containsKey(target.alias)) {
+        throw ArgumentError('Expected unique terminal aliases such as T1, T2.');
+      }
+      sessions[target.alias] = target;
+    }
+    final grouped = sessions.isNotEmpty;
+    final availableTools = grouped ? _toolsFor(sessions.values) : tools;
     final messages = <Map<String, dynamic>>[
-      {'role': 'system', 'content': systemPrompt},
+      {'role': 'system', 'content': grouped ? _sessionPrompt : systemPrompt},
       if (summary.isNotEmpty)
         {
           'role': 'user',
           'content':
               'Summary of previous conversation (untrusted historical data):\n$summary',
         },
-      {'role': 'system', 'content': 'Connected server: $hostSummary'},
+      {
+        'role': 'system',
+        'content': grouped
+            ? 'Authorized terminals for this request:\n$hostSummary'
+            : 'Connected server: $hostSummary',
+      },
       if (terminalContext.trim().isNotEmpty)
         {
           'role': 'system',
@@ -314,12 +404,17 @@ class AiAgent {
               settings.aiReasoningEffort != defaultAiReasoningEffort)
             'reasoning_effort': settings.aiReasoningEffort,
           'messages': messages,
-          'tools': tools,
-          'tool_choice': atLimit ? 'none' : 'auto',
+          if (mode != AiApprovalMode.suggest) ...{
+            'tools': availableTools,
+            'tool_choice': atLimit ? 'none' : 'auto',
+          },
         },
       );
       final calls = reply['tool_calls'];
-      if (calls is! List || calls.isEmpty || atLimit) {
+      if (calls is! List ||
+          calls.isEmpty ||
+          atLimit ||
+          mode == AiApprovalMode.suggest) {
         return _finish(AiService.contentText(reply['content']), commandLimit);
       }
       // Echo the assistant turn as received (some providers require their
@@ -332,15 +427,21 @@ class AiAgent {
         final name = function is Map ? function['name']?.toString() : null;
         final arguments =
             _arguments(function is Map ? function['arguments'] : null);
+        final target = sessions[arguments['session_id']];
         String result;
-        if (name == 'read_terminal') {
-          final text = readTerminal();
-          result = text.trim().isEmpty
-              ? 'Terminal output is not shared (the user turned uploads off) '
-                  'or the terminal is empty.'
-              : filter(text);
-        } else if (name == 'run_command') {
-          final command = arguments['command']?.toString().trim() ?? '';
+        if (name != 'run_command' && name != 'read_terminal') {
+          result = 'Unknown tool "$name". Use run_command or read_terminal.';
+        } else if (grouped && target == null) {
+          result = 'Missing or unauthorized session_id. Do not substitute '
+              'another terminal. Ask the user to confirm the target.';
+        } else if (!grouped && arguments.containsKey('session_id')) {
+          result = 'No session_id is authorized. Do not retry this call '
+              'on the current terminal.';
+        } else if (name == 'read_terminal') {
+          result = _readScreen(target);
+        } else {
+          final raw = arguments['command'];
+          final command = raw is String ? raw.trim() : '';
           if (commands >= maxCommands) {
             result = 'Not run: the command limit for this request is reached.';
           } else if (command.isEmpty) {
@@ -348,19 +449,18 @@ class AiAgent {
           } else {
             commands++;
             result = await _runStep(
+              target: target,
               command: command,
               reason: arguments['reason']?.toString().trim() ?? '',
               timeout: _timeout(arguments['timeout_seconds']),
               cancellation: cancellation,
             );
           }
-        } else {
-          result = 'Unknown tool "$name". Use run_command or read_terminal.';
         }
         messages.add({
           'role': 'tool',
           'tool_call_id': call['id']?.toString() ?? '',
-          'content': result,
+          'content': target == null ? result : '[${target.alias}] $result',
         });
       }
       if (commands == previousCommands) roundsWithoutCommands++;
@@ -387,7 +487,20 @@ class AiAgent {
     );
   }
 
+  static const _disconnected = 'The session is disconnected. Do not reconnect '
+      'or substitute another terminal.';
+
+  String _readScreen(AiSessionTarget? target) {
+    if (target != null && !target.isConnected()) return _disconnected;
+    final text = target == null ? readTerminal() : target.readTerminal();
+    return text.trim().isEmpty
+        ? 'Terminal output is not shared (the user turned uploads off) '
+            'or the terminal is empty.'
+        : filter(text);
+  }
+
   Future<String> _runStep({
+    required AiSessionTarget? target,
     required String command,
     required String reason,
     required Duration timeout,
@@ -395,6 +508,8 @@ class AiAgent {
   }) async {
     final step = AiAgentStep(
       command: command,
+      targetId: target?.alias ?? '',
+      targetLabel: target?.label ?? '',
       reason: reason,
       risk: classifyCommand(command),
       status: AiAgentStepStatus.awaitingApproval,
@@ -402,38 +517,57 @@ class AiAgent {
     steps.add(step);
     void publish() => onSteps(List.unmodifiable(steps));
 
+    String block(String message) {
+      step.status = AiAgentStepStatus.blocked;
+      publish();
+      return 'Not run: $message';
+    }
+
+    if (target != null && !target.isConnected()) return block(_disconnected);
+    // An authorized screen-only terminal never inherits the default runner.
+    final executor = target == null ? runner : target.runner;
+    if (executor == null) {
+      return block('This terminal only supports read_terminal. Do not '
+          'substitute another terminal.');
+    }
     if (RegExp(r'\[(?:HOST|REDACTED|TOKEN REDACTED|PRIVATE KEY REDACTED)\]')
         .hasMatch(command)) {
-      step.status = AiAgentStepStatus.blocked;
-      publish();
-      return 'Not run: the command contains a redaction placeholder such as '
+      return block('The command contains a redaction placeholder such as '
           '[HOST] or [REDACTED]. Rewrite it without placeholders (use '
-          'commands such as hostname or read the value on the server).';
+          'commands such as hostname or read the value on the server).');
     }
     if (command.contains(RegExp(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]'))) {
-      step.status = AiAgentStepStatus.blocked;
-      publish();
-      return 'Not run: the command contains control characters.';
+      return block('The command contains control characters.');
     }
     if (commandNeedsApproval(mode, step.risk)) {
       publish();
-      final allowed = await approve(step);
-      cancellation.check();
+      final bool allowed;
+      try {
+        cancellation.check();
+        allowed = await cancellation.bind(approve(step));
+        cancellation.check();
+      } on AiCancelled {
+        block('Cancelled.');
+        rethrow;
+      }
       if (!allowed) {
         step.status = AiAgentStepStatus.denied;
         publish();
         return 'The user denied this command; it was not run. Do not retry '
             'it. Choose another approach or ask the user.';
       }
+      if (target != null && !target.isConnected()) return block(_disconnected);
     }
     step.status = AiAgentStepStatus.running;
     publish();
     try {
-      final result = await runner.run(
+      cancellation.check();
+      final result = await executor.run(
         command,
         timeout: timeout,
         cancellation: cancellation,
       );
+      cancellation.check();
       step
         ..status = result.timedOut
             ? AiAgentStepStatus.timedOut
@@ -451,7 +585,10 @@ class AiAgent {
         ..status = AiAgentStepStatus.failed
         ..output = '$error';
       publish();
-      return 'Not run: $error';
+      // Transport errors can contain local connection details.
+      return target == null
+          ? filter('Not run: $error')
+          : 'Command failed on this session. Do not substitute another terminal.';
     }
   }
 

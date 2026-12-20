@@ -13,7 +13,7 @@ Future<bool> confirmAiRisk(BuildContext context, AiWorkspace workspace) async {
       title: const LText('使用 AI Agent 前请了解风险'),
       content: const SingleChildScrollView(
           child: LText(
-              'AI 可能生成错误或危险命令，造成数据丢失、服务中断或安全问题。执行前请检查完整命令并做好备份。命令会发送到当前终端，请确认终端处于可输入命令的状态。\n\n'
+              'AI 可能生成错误或危险命令，造成数据丢失、服务中断或安全问题。执行前请检查完整命令并做好备份。命令会发送到所选终端，请核对目标和执行权限。\n\n'
               '对话会发送给你配置的 AI 服务商；开启终端输出上传后，近期终端内容也会被发送。脱敏无法保证移除所有敏感信息，请勿上传密码、密钥或隐私数据。')),
       actions: [
         TextButton(

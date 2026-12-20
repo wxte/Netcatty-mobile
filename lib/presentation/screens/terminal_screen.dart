@@ -7,12 +7,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
 import 'package:xterm2/xterm.dart';
 
+import '../../application/ai_session_directory.dart';
 import '../../application/session_controller.dart';
 import '../../application/home_navigation.dart';
 import '../../application/live_activity_controller.dart';
 import '../../application/settings_controller.dart';
 import '../../application/vault_controller.dart';
-import '../../infrastructure/ai/ai_agent.dart';
 import '../../infrastructure/ai/ai_service.dart';
 import '../widgets/ai_panel.dart';
 import '../widgets/ai_providers_page.dart';
@@ -568,6 +568,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
       final remember = await workspace.remembersHistory(session.host.id);
       final history = await workspace.conversation(session.host.id);
       if (!mounted) return;
+      final directory = AiSessionDirectory(
+        session,
+        () => mounted ? ref.read(sessionControllerProvider).sessions : const [],
+      );
       // Request permission in the foreground for the notification fallback.
       if (settings.aiBackgroundAlerts) {
         unawaited(ref
@@ -602,7 +606,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                   .read(settingsControllerProvider.notifier)
                   .update(current.copyWith(aiIncludeTerminalContext: enabled));
             },
-            terminalContext: () => terminalAiContextText(session.terminal),
+            terminalContext: directory.primary.readTerminal,
+            availableSessions: directory.available,
+            onTargetCommand: directory.send,
             onModelChanged: (model) async {
               final current = await repository.loadSettings();
               await ref.read(settingsControllerProvider.notifier).update(
@@ -617,9 +623,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
             },
             // Catty's own commands use a separate exec channel on this
             // session's SSH connection; Telnet has none (suggestions only).
-            commandRunner: session.sshClient == null
-                ? null
-                : SshAgentCommandRunner(() => session.sshClient),
+            commandRunner: directory.primary.runner,
             onBackgroundAlert: (kind, title, body) {
               if (!mounted) return;
               ref.read(liveActivityControllerProvider).cattyStatus(CattyAlert(
@@ -636,11 +640,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                   );
             },
             onCommand: (command, execute) async {
-              ref.read(sessionControllerProvider.notifier).sendToSession(
-                    session.id,
-                    command,
-                    enter: execute,
-                  );
+              directory.send(directory.primary, command, execute);
             },
           ),
         ),
