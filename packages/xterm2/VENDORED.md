@@ -14,7 +14,9 @@ keyboards that keep their own copy of the text.
 
 The optional `TerminalView.onLongPressStart` callback in
 `lib/src/ui/gesture/gesture_handler.dart` lets the app show clipboard actions
-after word selection, even if the pressed cell was empty.
+after word selection, even if the pressed cell was empty. For touch input,
+`TerminalView` waits until tap-up to request the keyboard so a long press or
+scroll keeps the text under the finger.
 
 To upgrade: copy the new release's `lib/`, `LICENSE` and `pubspec.yaml` here and
 re-apply the change in `lib/src/ui/custom_text_edit.dart` and

@@ -412,10 +412,13 @@ class _TerminalPaneState extends State<_TerminalPane> {
           final endHandle = selection == null
               ? null
               : _selectionHandlePosition(selection.end);
-          final menuAnchor =
-              selection == null ? _pasteAnchor : startHandle ?? endHandle;
+          final menuAnchor = selection == null
+              ? _pasteAnchor
+              : startHandle ?? endHandle ?? _visibleSelectionCenter(selection);
           return TapRegion(
-            onTapOutside: menuAnchor == null ? null : (_) => _dismissMenu(),
+            onTapOutside: selection != null || _pasteAnchor != null
+                ? (_) => _dismissMenu()
+                : null,
             child: Stack(
               key: _terminalStackKey,
               fit: StackFit.expand,
@@ -566,6 +569,15 @@ class _TerminalPaneState extends State<_TerminalPane> {
     } finally {
       _copySnapshotOpen = false;
     }
+  }
+
+  // A wrapped word can span the whole viewport with both handles offscreen.
+  // Keep its menu reachable until the selection itself scrolls out of view.
+  Offset? _visibleSelectionCenter(BufferRange selection) {
+    final render = _terminalViewKey.currentState?.renderTerminal;
+    if (render == null || !render.attached || !render.hasSize) return null;
+    final center = render.getCellOffset(render.size.center(Offset.zero));
+    return selection.contains(center) ? _selectionHandlePosition(center) : null;
   }
 
   Offset? _selectionHandlePosition(CellOffset offset) {

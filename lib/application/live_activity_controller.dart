@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../domain/models/settings.dart';
 import '../infrastructure/ssh/ssh_service.dart';
+import 'catty_alert_preview.dart';
 import 'session_controller.dart';
 import 'settings_controller.dart';
 
@@ -69,17 +70,15 @@ Map<String, Object?>? buildLiveActivityPayload({
     'count': sessions.sessions.length,
     'sessions': listed.map(describe).toList(growable: false),
     'alertKind': alert?.kind ?? '',
-    'alertTitle': _clip(alert?.title ?? '', 60),
+    'alertTitle': clipAlertText(alert?.title ?? '', 60),
     // Prompts and commands can hold secrets and show on the Lock Screen:
     // same switch as the last-command line.
-    'alertBody':
-        settings.liveActivityShowCommand ? _clip(alert?.body ?? '', 140) : '',
+    'alertBody': settings.liveActivityShowCommand
+        ? clipAlertText(alert?.body ?? '', 140)
+        : '',
     'alertSessionId': alert?.sessionId ?? '',
   };
 }
-
-String _clip(String text, int max) =>
-    text.length > max ? '${text.substring(0, max)}…' : text;
 
 /// The session id in a Live Activity deep link, or null for other links.
 ///
@@ -165,6 +164,9 @@ class LiveActivityController {
 
   /// Catty's ongoing state (running / approval), shown on leaving the app.
   CattyAlert? _catty;
+  // Re-entering the background can repeat the same pending approval.
+  // Keep its state visible, but request a sound only once per decision.
+  bool _approvalAlerted = false;
   bool _background = false;
 
   bool get _supported => !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
@@ -188,6 +190,14 @@ class LiveActivityController {
   /// or waits for approval still shows it.
   void cattyStatus(CattyAlert status) {
     if (_disposed || !_supported) return;
+    final previous = _catty;
+    if (status.kind == 'approval' &&
+        previous?.kind == 'approval' &&
+        previous?.sessionId == status.sessionId &&
+        previous?.body == status.body) {
+      return;
+    }
+    _approvalAlerted = false;
     final ongoing = status.kind == 'running' || status.kind == 'approval';
     _catty = ongoing ? status : null;
     _updateKeepAlive(status.kind);
@@ -199,7 +209,7 @@ class LiveActivityController {
       }
       return;
     }
-    unawaited(_show(status, ping: status.kind != 'running'));
+    unawaited(_show(status));
   }
 
   /// iOS drops Live Activity updates from an app kept running in the
@@ -228,7 +238,7 @@ class LiveActivityController {
     if (background) {
       final catty = _catty;
       if (catty != null && _alertsOn) {
-        unawaited(_show(catty, ping: catty.kind == 'approval'));
+        unawaited(_show(catty));
       }
       return;
     }
@@ -241,8 +251,11 @@ class LiveActivityController {
     unawaited(_invokeQuietly('clearNotifications'));
   }
 
-  Future<void> _show(CattyAlert alert, {required bool ping}) async {
+  Future<void> _show(CattyAlert alert) async {
     if (_disposed) return;
+    final approval = alert.kind == 'approval';
+    final ping = approval ? !_approvalAlerted : alert.kind != 'running';
+    if (approval) _approvalAlerted = true;
     final generation = ++_alertGeneration;
     _alert = alert;
     _debounce?.cancel();
@@ -261,7 +274,7 @@ class LiveActivityController {
     await _invokeQuietly('notify', {
       'kind': alert.kind,
       'title': alert.title,
-      'body': _showDetails ? _clip(alert.body, 180) : '',
+      'body': _showDetails ? clipAlertText(alert.body, 180) : '',
       'sessionId': alert.sessionId,
     });
   }

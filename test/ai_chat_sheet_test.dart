@@ -524,6 +524,103 @@ void main() {
 }
 
 void _agentTests() {
+  Future<void> send(WidgetTester tester, String prompt) async {
+    await tester.enterText(find.byKey(const ValueKey('ai-chat-input')), prompt);
+    await tester.tap(find.byKey(const ValueKey('ai-chat-send')));
+    await tester.pumpAndSettle();
+  }
+
+  http.Response unsupported() =>
+      http.Response('{"error":{"message":"tools are not supported"}}', 400);
+
+  for (final mode in ['auto', 'confirm']) {
+    testWidgets('a tool rejection only falls back for the current turn ($mode)',
+        (tester) async {
+      final ran = <String>[];
+      final requestedTools = <bool>[];
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+              body: _testSheet(
+        settings: AppSettings(aiApprovalMode: mode),
+        commandRunner: _FakeRunner(ran),
+        service: AiService(client: MockClient((request) async {
+          requestedTools
+              .add((jsonDecode(request.body) as Map).containsKey('tools'));
+          return switch (requestedTools.length) {
+            1 => unsupported(),
+            2 => _chatResponse('suggestion only'),
+            3 => _toolCallResponse('df -h'),
+            _ => _chatResponse('disk ok'),
+          };
+        })),
+      ))));
+
+      await send(tester, 'first question');
+      expect(requestedTools, [true, false]);
+      expect(ran, isEmpty);
+      expect(find.textContaining('本次仅提供建议'), findsOneWidget);
+      expect(find.text('suggestion only'), findsOneWidget);
+      expect(find.text(mode == 'auto' ? '自动' : '确认'), findsOneWidget);
+
+      await send(tester, 'check disk');
+      expect(find.textContaining('本次仅提供建议'), findsNothing);
+      if (mode == 'confirm') {
+        expect(ran, isEmpty);
+        await tester.tap(find.byKey(const ValueKey('ai-agent-allow')));
+        await tester.pumpAndSettle();
+      }
+      expect(requestedTools, [true, false, true, true]);
+      expect(ran, ['df -h']);
+      expect(find.text('disk ok'), findsOneWidget);
+    });
+  }
+
+  for (final (reason, response) in [
+    (
+      'empty reply',
+      http.Response('{"choices":[{"message":{"content":null}}]}', 200)
+    ),
+    (
+      'truncated reply',
+      http.Response(
+          '{"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}',
+          200)
+    ),
+    ('tool rejection', unsupported()),
+  ]) {
+    testWidgets('preserves steps and never resubmits after $reason',
+        (tester) async {
+      final ran = <String>[];
+      final alerts = <String>[];
+      List<AiChatMessage> history = const [];
+      var calls = 0;
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+              body: _testSheet(
+        commandRunner: _FakeRunner(ran),
+        onMessagesChanged: (messages) => history = messages,
+        onBackgroundAlert: (kind, _, __) => alerts.add(kind),
+        service: AiService(
+            client: MockClient((_) async =>
+                ++calls == 1 ? _toolCallResponse('df -h') : response)),
+      ))));
+
+      await send(tester, 'check disk');
+      expect(calls, 2);
+      expect(ran, ['df -h']);
+      expect(alerts.where((kind) => kind != 'running'), ['failed']);
+      expect(find.byKey(const ValueKey('ai-chat-error')), findsOneWidget);
+      expect(find.text('exit 0'), findsOneWidget);
+      expect(history, hasLength(2));
+      expect(history.last.role, AiChatRole.assistant);
+      expect(history.last.content, contains('回复中断'));
+      expect(history.last.command, isNull);
+      expect(history.last.steps.single.command, 'df -h');
+      expect(history.last.steps.single.exitCode, 0);
+      expect(history.last.steps.single.output, contains('ok'));
+    });
+  }
+
   for (final (allow, expected) in [
     (true, 'restarted'),
     (false, 'left alone')

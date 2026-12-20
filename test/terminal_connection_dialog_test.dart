@@ -231,23 +231,12 @@ void main() {
     );
   });
 
-  testWidgets('long press pastes on blank cells and copies next to a selection',
-      (tester) async {
+  Future<void> pumpTerminals(
+    WidgetTester tester,
+    List<ActiveTerminalSession> sessions,
+  ) async {
     SharedPreferences.setMockInitialValues({});
     final repository = await VaultRepository.open();
-    ActiveTerminalSession session(String name) => ActiveTerminalSession(
-          id: name,
-          host: _host(name, name),
-          terminal: Terminal(),
-          verifyHostKey: _acceptHostKey,
-          keyboardInteractive: null,
-        );
-    final first = session('First');
-    final second = session('Second');
-    final sent = <String>[];
-    first.terminal.onOutput = sent.add;
-    second.terminal.onOutput = sent.add;
-    first.terminal.write('alpha beta\x1b[?2004h');
     await tester.pumpWidget(ProviderScope(
       overrides: [
         vaultRepositoryProvider.overrideWithValue(repository),
@@ -255,12 +244,159 @@ void main() {
             .overrideWith((ref) => _SeededSessionController(
                   ref.read(vaultControllerProvider.notifier),
                   ref,
-                  SessionState(sessions: [first, second]),
+                  SessionState(sessions: sessions),
                 )),
       ],
       child: const MaterialApp(home: Scaffold(body: TerminalScreen())),
     ));
     await tester.pump();
+  }
+
+  ActiveTerminalSession session(String name) => ActiveTerminalSession(
+        id: name,
+        host: _host(name, name),
+        terminal: Terminal(),
+        verifyHostKey: _acceptHostKey,
+        keyboardInteractive: null,
+      );
+
+  testWidgets('holding text keeps the keyboard hidden until a fresh tap',
+      (tester) async {
+    final first = session('First');
+    await pumpTerminals(tester, [first]);
+    final view = find.byType(TerminalView);
+    final keyboard =
+        find.byKey(const ValueKey('terminal-action-hide-keyboard'));
+    final copy = find.byKey(const ValueKey('copy-terminal-selection'));
+    final paste = find.byKey(const ValueKey('paste-terminal-clipboard'));
+    final terminal = first.terminal;
+    terminal.write('\r\n' * (terminal.viewHeight - 1));
+    terminal.write('bottom');
+    await tester.pump();
+    await tester.tap(keyboard);
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isFalse);
+
+    final render = tester.state<TerminalViewState>(view).renderTerminal;
+    final word = render.localToGlobal(
+      render.getOffset(CellOffset(2, terminal.buffer.height - 1)) +
+          Offset(0, render.cellSize.height / 2),
+    );
+    final hold = await tester.startGesture(word);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(tester.testTextInput.isVisible, isFalse);
+    await tester.pump(const Duration(milliseconds: 400));
+    await hold.up();
+    await tester.pump();
+    expect(copy, findsOneWidget);
+    expect(tester.testTextInput.isVisible, isFalse);
+    await tester.tapAt(tester.getCenter(view));
+    await tester.pump();
+    expect(copy, findsNothing);
+    expect(tester.testTextInput.isVisible, isFalse);
+
+    final blank = tester.getTopRight(view) + const Offset(-30, 30);
+    await tester.longPressAt(blank);
+    await tester.pump();
+    expect(paste, findsOneWidget);
+    expect(copy, findsNothing);
+    expect(tester.testTextInput.isVisible, isFalse);
+    await tester.tapAt(tester.getCenter(view));
+    await tester.pumpAndSettle();
+    expect(paste, findsNothing);
+    expect(tester.testTextInput.isVisible, isTrue);
+  });
+
+  testWidgets('a wrapped selection spanning the viewport keeps its menu',
+      (tester) async {
+    final first = session('First');
+    await pumpTerminals(tester, [first]);
+    final view = find.byType(TerminalView);
+    final terminal = first.terminal;
+    final word = 'x' * (terminal.viewWidth * terminal.viewHeight * 3);
+    terminal.write(word);
+    await tester.pumpAndSettle();
+    final terminalView = tester.widget<TerminalView>(view);
+    final scroll = terminalView.scrollController!;
+    final halfway = scroll.position.maxScrollExtent / 2;
+    scroll.jumpTo(halfway);
+    await tester.pump();
+    final middle = tester.getCenter(view);
+    await tester.longPressAt(middle);
+    await tester.pump();
+    final selection = terminalView.controller!.selectionFor(terminal.buffer);
+    expect(selection, isNotNull);
+    expect(terminal.buffer.getText(selection), word);
+    expect(find.byKey(const ValueKey('terminal-selection-handle-start')),
+        findsNothing);
+    expect(find.byKey(const ValueKey('terminal-selection-handle-end')),
+        findsNothing);
+    final copy = find.byKey(const ValueKey('copy-terminal-selection'));
+    final paste = find.byKey(const ValueKey('paste-terminal-clipboard'));
+    expect(copy, findsOneWidget);
+    expect(paste, findsOneWidget);
+    expect(tester.getRect(view).contains(tester.getCenter(copy)), isTrue);
+    await tester
+        .tap(find.byKey(const ValueKey('terminal-action-hide-keyboard')));
+    await tester.pumpAndSettle();
+    expect(terminalView.controller!.selection, isNull);
+    expect(copy, findsNothing);
+    await tester.tapAt(middle);
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isFalse);
+    expect(scroll.offset, closeTo(halfway, 1));
+
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    // Start a new gesture outside the preceding tap's double-tap window.
+    await tester.pump(const Duration(milliseconds: 400));
+    final swipe = await tester.startGesture(middle);
+    await tester.pump(const Duration(milliseconds: 200));
+    await swipe.moveBy(const Offset(0, 30));
+    await tester.pump(const Duration(milliseconds: 50));
+    await swipe.moveBy(const Offset(0, 90));
+    await swipe.up();
+    await tester.pumpAndSettle();
+    expect(scroll.offset, lessThan(scroll.position.maxScrollExtent));
+    expect(tester.testTextInput.isVisible, isFalse);
+    expect(paste, findsNothing);
+  });
+
+  testWidgets('long press in a split pane preserves keyboard focus',
+      (tester) async {
+    final first = session('First');
+    final second = session('Second');
+    await pumpTerminals(tester, [first, second]);
+    await tester.tap(find.byKey(const ValueKey('terminal-action-split')));
+    await tester.pumpAndSettle();
+    final panes = find.byType(TerminalView);
+    expect(panes, findsNWidgets(2));
+    await tester.tap(panes.first);
+    await tester.pumpAndSettle();
+    final firstFocus = tester.widget<TerminalView>(panes.first).focusNode!;
+    expect(firstFocus.hasFocus, isTrue);
+    await tester.longPress(panes.last);
+    await tester.pump();
+    final paste = find.byKey(const ValueKey('paste-terminal-clipboard'));
+    expect(
+        tester.getRect(panes.last).contains(tester.getCenter(paste)), isTrue);
+    expect(firstFocus.hasFocus, isTrue);
+    await tester.tap(panes.first);
+    await tester.pump();
+    expect(paste, findsNothing);
+    await tester.tap(panes.last);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TerminalView>(panes.last).focusNode!.hasFocus, isTrue);
+  });
+
+  testWidgets('long press pastes on blank cells and copies next to a selection',
+      (tester) async {
+    final first = session('First');
+    final second = session('Second');
+    final sent = <String>[];
+    first.terminal.onOutput = sent.add;
+    second.terminal.onOutput = sent.add;
+    first.terminal.write('alpha beta\x1b[?2004h');
+    await pumpTerminals(tester, [first, second]);
 
     final messenger = tester.binding.defaultBinaryMessenger;
     String? copied;

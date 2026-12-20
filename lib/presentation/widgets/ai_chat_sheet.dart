@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../application/catty_alert_preview.dart';
 import '../../domain/models/host.dart';
 import '../../domain/models/settings.dart';
 import '../../infrastructure/ai/ai_agent.dart';
@@ -96,16 +97,13 @@ class _AiChatSheetState extends State<AiChatSheet> {
   String _pendingProgress = '';
   late AiApprovalMode _approval;
   var _agentRunning = false;
-  var _toolsUnsupported = false;
   List<AiAgentStep> _liveSteps = const [];
   AiAgentStep? _awaitingStep;
   Completer<bool>? _approvalDecision;
 
   /// Catty runs commands itself (instead of only suggesting them).
   bool get _agentMode =>
-      widget.commandRunner != null &&
-      _approval != AiApprovalMode.suggest &&
-      !_toolsUnsupported;
+      widget.commandRunner != null && _approval != AiApprovalMode.suggest;
 
   AppSettings get _settings =>
       (_profile?.apply(widget.settings) ?? widget.settings)
@@ -214,7 +212,8 @@ class _AiChatSheetState extends State<AiChatSheet> {
       _notifyMessagesChanged();
       _reportedCommand = null;
       final working = localized('Catty 正在处理');
-      widget.onBackgroundAlert?.call('running', working, _alertPreview(prompt));
+      widget.onBackgroundAlert
+          ?.call('running', working, cattyAlertPreview(prompt));
       Future<AiChatMessage> suggest() => widget.service.sendMessage(
             request: _filter(prompt),
             history: history,
@@ -254,7 +253,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
       if (!mounted) return;
       setState(() => _appendMessage(reply));
       _notifyMessagesChanged();
-      final preview = _alertPreview(
+      final preview = cattyAlertPreview(
           reply.content.trim().isEmpty ? reply.command ?? '' : reply.content);
       final done = localized('Catty 已回答');
       widget.onBackgroundAlert?.call('done', done, preview);
@@ -266,7 +265,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
       } else {
         final failed = localized('Catty 出错了');
         widget.onBackgroundAlert
-            ?.call('failed', failed, _alertPreview('$error'));
+            ?.call('failed', failed, cattyAlertPreview('$error'));
       }
     } finally {
       _progressTimer?.cancel();
@@ -333,24 +332,25 @@ class _AiChatSheetState extends State<AiChatSheet> {
         supportsReasoning: _profile?.reasoning ?? true,
         cancellation: token,
       );
-    } on AiToolsUnsupported catch (error) {
-      if (mounted) {
-        const notice = '当前模型不支持工具调用，已改用建议模式回答；换用支持工具调用的模型即可让 Catty 自动执行';
+    } catch (error) {
+      if (!mounted) rethrow;
+      // Only this question falls back. Never resubmit a request once the
+      // agent has recorded a step, even if the provider later rejects tools.
+      if (error is AiToolsUnsupported && agent.steps.isEmpty) {
+        const notice = '当前模型拒绝了工具调用，本次仅提供建议。下次提问仍按所选模式处理。';
         setState(() {
-          _toolsUnsupported = true;
           _agentRunning = false;
           _error = error.detail.isEmpty
               ? localized(notice)
               : '${localized(notice)}\n${error.detail}';
         });
+        return fallback();
       }
-      return fallback();
-    } on AiCancelled {
-      // Keep what already ran in the conversation.
-      if (agent.steps.isNotEmpty && mounted) {
+      if (agent.steps.isNotEmpty) {
         setState(() => _appendMessage(AiChatMessage(
               role: AiChatRole.assistant,
-              content: '已停止。',
+              content:
+                  localized(error is AiCancelled ? '已停止。' : '回复中断，请查看以上步骤的结果。'),
               steps: List.unmodifiable(agent.steps),
             )));
         _notifyMessagesChanged();
@@ -388,16 +388,6 @@ class _AiChatSheetState extends State<AiChatSheet> {
     return allowed;
   }
 
-  /// One plain line for the Dynamic Island: no code blocks or markdown.
-  static String _alertPreview(String text) {
-    final plain = text
-        .replaceAll(RegExp(r'```[\s\S]*?```'), ' ')
-        .replaceAll(RegExp(r'[#*_`>]+'), ' ')
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .trim();
-    return plain.length > 120 ? '${plain.substring(0, 120)}…' : plain;
-  }
-
   void _decide(bool allowed) {
     final decision = _approvalDecision;
     if (decision != null && !decision.isCompleted) decision.complete(allowed);
@@ -431,7 +421,6 @@ class _AiChatSheetState extends State<AiChatSheet> {
     final previous = _approval;
     setState(() {
       _approval = mode;
-      _toolsUnsupported = false;
       _error = null;
     });
     try {
@@ -497,8 +486,6 @@ class _AiChatSheetState extends State<AiChatSheet> {
     final previous = _selectedModel;
     setState(() {
       _selectedModel = model;
-      // A different model may support tool calling.
-      _toolsUnsupported = false;
       _error = null;
     });
     try {

@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:netcatty_mobile/application/catty_alert_preview.dart';
 import 'package:netcatty_mobile/application/live_activity_controller.dart';
 import 'package:netcatty_mobile/application/session_controller.dart';
 import 'package:netcatty_mobile/application/vault_controller.dart';
@@ -38,6 +39,33 @@ class _Sessions extends SessionController {
 }
 
 void main() {
+  group('Catty preview', () {
+    test('extracts the result above a table without Markdown or URLs', () {
+      const reply = '''
+✅ **Caddy 官方最新稳定版**已安装完成，运行正常。
+
+### 安装信息
+| 项目 | 状态 |
+| --- | --- |
+| 系统 | Debian |
+''';
+      expect(cattyAlertPreview(reply), '✅ Caddy 官方最新稳定版已安装完成，运行正常。');
+      expect(
+          cattyAlertPreview('## 结果\n\n[服务](https://example.invalid) **正常**。'),
+          '服务 正常。');
+      expect(cattyAlertPreview('~~~bash\nprivate output\n~~~'), isEmpty);
+      expect(cattyAlertPreview('| A | B |\n|---|---|\n| x | y |'), isEmpty);
+      expect(cattyAlertPreview('- **服务 A** 正常\n- 服务 B 正常'), '服务 A 正常');
+    });
+
+    test('never cuts through a character at any preview length', () {
+      final prefix = '好' * 119;
+      expect(cattyAlertPreview('$prefix🧑‍💻 后续'), '$prefix…');
+      expect(clipAlertText('a👨‍👩‍👦b', 3), 'a…');
+      expect(clipAlertText('a✅', 2), 'a✅');
+    });
+  });
+
   group('Catty background alerts', () {
     const channel = MethodChannel('app.netcatty.mobile/live_activity');
     final ios = TargetPlatformVariant.only(TargetPlatform.iOS);
@@ -96,6 +124,37 @@ void main() {
           ['approval', 'failed', 'done']);
       expect(calls.where((c) => c.method == 'notify'), isEmpty);
     }, variant: ios);
+
+    for (final fallback in [false, true]) {
+      testWidgets(
+          'one alert per approval across app switches (fallback=$fallback)',
+          (tester) async {
+        final controller =
+            await start(tester, onSync: () async => fallback ? 'notify' : null);
+        controller.cattyStatus(event('approval'));
+        controller.setBackground(true);
+        await tester.pump();
+        controller.setBackground(false);
+        controller.setBackground(true);
+        controller.cattyStatus(event('approval'));
+        await tester.pump();
+        Iterable<MethodCall> alerts() => calls
+            .where((c) => c.method == 'sync' && c.arguments['alert'] == true);
+        Iterable<MethodCall> notifications() =>
+            calls.where((c) => c.method == 'notify');
+        expect(alerts(), hasLength(1));
+        expect(notifications(), hasLength(fallback ? 1 : 0));
+        final latest = calls.lastWhere((c) => c.method == 'sync');
+        expect(latest.arguments['alertKind'], 'approval');
+        expect(latest.arguments['alert'], isNull);
+
+        controller.cattyStatus(event('running'));
+        controller.cattyStatus(event('approval'));
+        await tester.pump();
+        expect(alerts(), hasLength(2));
+        expect(notifications(), hasLength(fallback ? 2 : 0));
+      }, variant: ios);
+    }
 
     testWidgets('fallback respects privacy and never notifies for progress',
         (tester) async {

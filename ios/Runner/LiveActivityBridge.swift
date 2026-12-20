@@ -80,8 +80,14 @@ enum LiveActivityBridge {
         }
         let state = NetcattyLiveActivityManager.contentState(from: arguments)
         let alert = (arguments["alert"] as? Bool ?? false) && !state.alertKind.isEmpty
+        if alert || state.alertKind == "running" {
+          CattyNotifications.invalidatePending()
+        }
+        let generation = CattyNotifications.generation
         Task { @MainActor in
-          NetcattyLiveActivityManager.shared.sync(state, alert: alert, completion: result)
+          NetcattyLiveActivityManager.shared.sync(
+            state, alert: alert, generation: generation, completion: result
+          )
         }
       case "end":
         Task { @MainActor in
@@ -108,6 +114,7 @@ enum LiveActivityBridge {
       queue: .main
     ) { _ in
       backgroundSince = nil
+      CattyNotifications.invalidatePending()
       channel.invokeMethod("foreground", arguments: nil)
     }
     if #available(iOS 16.2, *) {
@@ -188,7 +195,8 @@ final class NetcattyLiveActivityManager {
   /// Choose one alert channel before sending anything to ActivityKit.
   func sync(
     _ state: NetcattyActivityAttributes.ContentState,
-    alert: Bool = false,
+    alert: Bool,
+    generation: UInt,
     completion: @escaping FlutterResult
   ) {
     enqueue { [weak self] in
@@ -197,7 +205,8 @@ final class NetcattyLiveActivityManager {
         state: state,
         staleDate: Date().addingTimeInterval(Self.staleAfter)
       )
-      if alert && UIApplication.shared.applicationState == .active {
+      if alert && (generation != CattyNotifications.generation ||
+                   UIApplication.shared.applicationState != .background) {
         completion(nil)
         return
       }
@@ -294,6 +303,12 @@ protocol KeepAliveAudioControl: AnyObject {
 /// without location, where iOS ignores Live Activity updates). Never prompts by itself: permission is asked for while
 /// the app is in the foreground.
 enum CattyNotifications {
+  // Accessed on the main queue. Invalidate both queued ActivityKit alerts
+  // and pending notification permission lookups across foreground changes.
+  private(set) static var generation: UInt = 0
+
+  static func invalidatePending() { generation &+= 1 }
+
   private static let identifiers = ["catty-done", "catty-failed", "catty-approval"]
 
   static func requestAuthorization(completion: @escaping FlutterResult) {
@@ -304,6 +319,7 @@ enum CattyNotifications {
 
   static func post(arguments: [String: Any], completion: @escaping FlutterResult) {
     let center = UNUserNotificationCenter.current()
+    let requested = generation
     center.getNotificationSettings { settings in
       let allowed = settings.authorizationStatus == .authorized
         || settings.authorizationStatus == .provisional
@@ -327,7 +343,8 @@ enum CattyNotifications {
       )
       DispatchQueue.main.async {
         // The app can return while notification permissions are being read.
-        guard UIApplication.shared.applicationState == .background else {
+        guard requested == generation,
+              UIApplication.shared.applicationState == .background else {
           completion(false)
           return
         }
@@ -339,6 +356,7 @@ enum CattyNotifications {
   }
 
   static func clear() {
+    invalidatePending()
     let center = UNUserNotificationCenter.current()
     center.removeDeliveredNotifications(withIdentifiers: identifiers)
     center.removePendingNotificationRequests(withIdentifiers: identifiers)

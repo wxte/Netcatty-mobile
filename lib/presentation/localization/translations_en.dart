@@ -120,8 +120,9 @@ const englishTranslations = <String, String>{
   '当前模型不支持工具调用': 'This model does not support tool calling',
   r'AI 响应超时：${requestTimeout.inSeconds} 秒内未完成，请重试或更换模型':
       r'AI request timed out after ${requestTimeout.inSeconds} s. Retry or choose another model',
-  '当前模型不支持工具调用，已改用建议模式回答；换用支持工具调用的模型即可让 Catty 自动执行':
-      'This model does not support tool calling, so Catty answered in suggestion mode. Choose a model with tool calling to let Catty run commands itself',
+  '当前模型拒绝了工具调用，本次仅提供建议。下次提问仍按所选模式处理。':
+      'The model rejected tool calls. Catty will only suggest commands for this reply. Your next question will use the selected mode.',
+  '回复中断，请查看以上步骤的结果。': 'The reply was interrupted. Check the results above.',
   '已停止。': 'Stopped.',
   '切换到完全自动？': 'Switch to full auto?',
   'Catty 会自己执行修改系统的命令（安装、重启服务、修改配置等），只有删除、格式化、重启机器等高危命令才会先问你。建议只在你清楚任务内容时使用。':

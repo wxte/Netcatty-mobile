@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -256,6 +257,8 @@ class TerminalViewState extends State<TerminalView> {
   int? _hoveredHyperlinkId;
 
   var _hyperlinkModifierPressed = false;
+
+  bool _focusOnTapUp = false;
 
   late TerminalController _controller;
 
@@ -578,6 +581,9 @@ class TerminalViewState extends State<TerminalView> {
   }
 
   void _onTapUp(TapUpDetails details) {
+    if (_focusOnTapUp && _controller.selection == null) {
+      _focusForInput();
+    }
     _updateHyperlinkModifierState();
     final offset = renderTerminal.getCellOffset(details.localPosition);
     final hyperlink = switch (_hyperlinkModifierPressed) {
@@ -623,15 +629,24 @@ class TerminalViewState extends State<TerminalView> {
     setState(() => _hyperlinkModifierPressed = pressed);
   }
 
-  void _onTapDown(_) {
+  void _onTapDown(TapDownDetails details) {
+    // Touch down also fires before a long press or slow scroll. Raising the
+    // keyboard then would move the text out from under the user's finger.
+    _focusOnTapUp = false;
     if (_controller.selection != null) {
       _controller.clearSelection();
+    } else if (details.kind == PointerDeviceKind.touch) {
+      _focusOnTapUp = true;
     } else {
-      if (!widget.hardwareKeyboardOnly) {
-        _customTextEditKey.currentState?.requestKeyboard();
-      } else {
-        _focusNode.requestFocus();
-      }
+      _focusForInput();
+    }
+  }
+
+  void _focusForInput() {
+    if (widget.hardwareKeyboardOnly) {
+      _focusNode.requestFocus();
+    } else {
+      requestKeyboard();
     }
   }
 
