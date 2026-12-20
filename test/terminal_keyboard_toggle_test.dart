@@ -105,6 +105,30 @@ void main() {
     expect(sent, ['\x03']);
   });
 
+  testWidgets('shortcut caps use full row height and sliding cancels repeat',
+      (tester) async {
+    final open = ValueNotifier(true);
+    addTearDown(open.dispose);
+    final sent = <String>[];
+    await tester.pumpWidget(_toolbar(
+        keyboardOpen: open, onShowKeyboard: _ignore, onSend: sent.add));
+    await tester.pumpAndSettle();
+    final up = find.text('↑');
+    expect(
+        tester
+            .getSize(find.ancestor(of: up, matching: find.byType(TextButton)))
+            .height,
+        greaterThanOrEqualTo(38));
+    final finger = await tester.startGesture(tester.getCenter(up));
+    await tester.pump(const Duration(milliseconds: 401));
+    expect(sent, ['\x1b[A']);
+    await finger.moveBy(const Offset(70, 0));
+    await tester.pump(const Duration(milliseconds: 250));
+    await finger.up();
+    await tester.pump();
+    expect(sent, ['\x1b[A']);
+  });
+
   testWidgets('removed default keys stay removed', (tester) async {
     await tester.pumpWidget(
       _toolbar(

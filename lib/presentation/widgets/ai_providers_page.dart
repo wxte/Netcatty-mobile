@@ -141,10 +141,17 @@ class _ProviderEditorState extends State<_ProviderEditor> {
       _error = null;
     });
     final service = AiService();
+    final endpoint = _endpoint.text;
+    final key = _key.text;
+    final original = _models.text;
     try {
-      final models = await service.fetchModels(
-          endpoint: _endpoint.text, apiKey: _key.text);
-      if (mounted) setState(() => _models.text = models.join('\n'));
+      final models = await service.fetchModels(endpoint: endpoint, apiKey: key);
+      if (mounted &&
+          endpoint == _endpoint.text &&
+          key == _key.text &&
+          original == _models.text) {
+        setState(() => _models.text = models.join('\n'));
+      }
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
     } finally {
@@ -187,49 +194,78 @@ class _ProviderEditorState extends State<_ProviderEditor> {
   @override
   Widget build(BuildContext context) => Scaffold(
       appBar: AppBar(title: const LText('服务商配置'), actions: [
+        if (MediaQuery.viewInsetsOf(context).bottom > 0)
+          IconButton(
+            tooltip: localized('收起键盘'),
+            onPressed: () => FocusScope.of(context).unfocus(),
+            icon: const Icon(Icons.keyboard_hide_outlined),
+          ),
         TextButton(onPressed: _busy ? null : _save, child: const LText('保存'))
       ]),
-      body: ListView(padding: const EdgeInsets.all(16), children: [
-        TextField(
-            key: const ValueKey('provider-name'),
-            controller: _name,
-            decoration: LInputDecoration(labelText: '名称')),
-        const SizedBox(height: 24),
-        TextField(
-            key: const ValueKey('provider-endpoint'),
-            controller: _endpoint,
-            decoration: LInputDecoration(labelText: 'API 地址（通常以 /v1 结尾）')),
-        const SizedBox(height: 24),
-        TextField(
-            key: const ValueKey('provider-key'),
-            controller: _key,
-            obscureText: true,
-            decoration: LInputDecoration(labelText: 'API Key（无鉴权接口可留空）')),
-        const SizedBox(height: 20),
-        OutlinedButton(
-            onPressed: _busy ? null : _fetch,
-            child: LText(_busy ? '正在拉取…' : '自动拉取模型')),
-        const SizedBox(height: 24),
-        TextField(
-            key: const ValueKey('provider-models'),
-            controller: _models,
-            minLines: 1,
-            maxLines: null,
-            keyboardType: TextInputType.multiline,
-            decoration: LInputDecoration(labelText: '模型列表（每行一个）')),
-        const SizedBox(height: 20),
-        SwitchListTile(
-            title: const LText('发送 JSON 模式参数'),
-            subtitle: const LText('默认关闭；仍会通过提示词请求结构化命令'),
-            value: _json,
-            onChanged: (v) => setState(() => _json = v)),
-        SwitchListTile(
-            title: const LText('发送思考强度参数'),
-            subtitle: const LText('不支持 reasoning_effort 的模型请关闭'),
-            value: _reasoning,
-            onChanged: (v) => setState(() => _reasoning = v)),
-        if (_error != null)
-          LText(_error!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error)),
-      ]));
+      body: SafeArea(
+          top: false,
+          child: ListView(
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              padding: const EdgeInsets.all(16),
+              children: [
+                TextField(
+                    key: const ValueKey('provider-name'),
+                    controller: _name,
+                    textInputAction: TextInputAction.next,
+                    decoration: LInputDecoration(labelText: '名称')),
+                const SizedBox(height: 24),
+                TextField(
+                    key: const ValueKey('provider-endpoint'),
+                    controller: _endpoint,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    smartDashesType: SmartDashesType.disabled,
+                    smartQuotesType: SmartQuotesType.disabled,
+                    textInputAction: TextInputAction.next,
+                    keyboardType: TextInputType.url,
+                    decoration:
+                        LInputDecoration(labelText: 'API 地址（通常以 /v1 结尾）')),
+                const SizedBox(height: 24),
+                TextField(
+                    key: const ValueKey('provider-key'),
+                    controller: _key,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    smartDashesType: SmartDashesType.disabled,
+                    smartQuotesType: SmartQuotesType.disabled,
+                    obscureText: true,
+                    decoration:
+                        LInputDecoration(labelText: 'API Key（无鉴权接口可留空）')),
+                const SizedBox(height: 20),
+                OutlinedButton(
+                    onPressed: _busy ? null : _fetch,
+                    child: LText(_busy ? '正在拉取…' : '自动拉取模型')),
+                const SizedBox(height: 24),
+                TextField(
+                    key: const ValueKey('provider-models'),
+                    controller: _models,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    smartDashesType: SmartDashesType.disabled,
+                    smartQuotesType: SmartQuotesType.disabled,
+                    minLines: 1,
+                    maxLines: null,
+                    keyboardType: TextInputType.multiline,
+                    decoration: LInputDecoration(labelText: '模型列表（每行一个）')),
+                const SizedBox(height: 20),
+                SwitchListTile(
+                    title: const LText('发送 JSON 模式参数'),
+                    subtitle: const LText('默认关闭；仍会通过提示词请求结构化命令'),
+                    value: _json,
+                    onChanged: (v) => setState(() => _json = v)),
+                SwitchListTile(
+                    title: const LText('发送思考强度参数'),
+                    subtitle: const LText('不支持 reasoning_effort 的模型请关闭'),
+                    value: _reasoning,
+                    onChanged: (v) => setState(() => _reasoning = v)),
+                if (_error != null)
+                  LText(_error!,
+                      style: TextStyle(
+                          color: Theme.of(context).colorScheme.error)),
+              ])));
 }

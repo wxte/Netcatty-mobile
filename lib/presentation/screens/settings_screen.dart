@@ -166,7 +166,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   @override
-  @override
   Widget build(BuildContext context) {
     final autoSyncState = ref.watch(autoSyncControllerProvider);
     // Sections open as pages of a nested navigator. The pages are rebuilt
@@ -776,6 +775,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     if (provider == SyncProviderType.webdav) ...[
                       TextField(
                         controller: endpoint,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        smartQuotesType: SmartQuotesType.disabled,
+                        smartDashesType: SmartDashesType.disabled,
+                        textInputAction: TextInputAction.next,
                         keyboardType: TextInputType.url,
                         decoration: LInputDecoration(
                           labelText: 'WebDAV 地址',
@@ -785,6 +789,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       const SizedBox(height: 10),
                       TextField(
                         controller: username,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        smartQuotesType: SmartQuotesType.disabled,
+                        smartDashesType: SmartDashesType.disabled,
+                        textInputAction: TextInputAction.next,
                         decoration: LInputDecoration(labelText: '用户名'),
                       ),
                       const SizedBox(height: 10),
@@ -796,6 +805,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     ] else if (provider == SyncProviderType.s3) ...[
                       TextField(
                         controller: endpoint,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        smartQuotesType: SmartQuotesType.disabled,
+                        smartDashesType: SmartDashesType.disabled,
+                        textInputAction: TextInputAction.next,
                         keyboardType: TextInputType.url,
                         decoration: LInputDecoration(
                           labelText: 'S3 Endpoint',
@@ -808,6 +822,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           Expanded(
                             child: TextField(
                               controller: s3Region,
+                              autocorrect: false,
+                              enableSuggestions: false,
+                              smartQuotesType: SmartQuotesType.disabled,
+                              smartDashesType: SmartDashesType.disabled,
+                              textInputAction: TextInputAction.next,
                               decoration: LInputDecoration(
                                 labelText: 'Region',
                                 hintText: 'us-east-1',
@@ -818,6 +837,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           Expanded(
                             child: TextField(
                               controller: s3Bucket,
+                              autocorrect: false,
+                              enableSuggestions: false,
+                              smartQuotesType: SmartQuotesType.disabled,
+                              smartDashesType: SmartDashesType.disabled,
+                              textInputAction: TextInputAction.next,
                               decoration: LInputDecoration(
                                 labelText: 'Bucket',
                               ),
@@ -828,6 +852,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       const SizedBox(height: 10),
                       TextField(
                         controller: s3AccessKeyId,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        smartQuotesType: SmartQuotesType.disabled,
+                        smartDashesType: SmartDashesType.disabled,
+                        textInputAction: TextInputAction.next,
                         decoration: LInputDecoration(
                           labelText: 'Access Key ID',
                         ),
@@ -852,6 +881,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       const SizedBox(height: 10),
                       TextField(
                         controller: s3Prefix,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        smartQuotesType: SmartQuotesType.disabled,
+                        smartDashesType: SmartDashesType.disabled,
                         decoration: LInputDecoration(
                           labelText: '对象前缀（可选）',
                           hintText: 'netcatty/mobile',
@@ -1025,6 +1058,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Widget _page(String title, List<Widget> children) => Scaffold(
         appBar: AppBar(title: LText(title)),
         body: ListView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           padding: EdgeInsets.fromLTRB(
             16,
             4,
@@ -1082,31 +1116,48 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     VoidCallback? onTap,
   }) {
     final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    final media = MediaQuery.of(context);
+    final stackValue = value != null &&
+        (media.size.width - media.padding.horizontal < 370 ||
+            media.textScaler.scale(15) > 18);
     return ListTile(
       key: key,
       minTileHeight: 52,
       leading: Icon(icon, size: 22),
       title: LText(title),
-      subtitle: subtitle == null ? null : LText(subtitle),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (value != null)
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 150),
-              child: LText(
-                value,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: muted, fontSize: 15),
-              ),
+      subtitle: stackValue
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                LText(value),
+                if (subtitle != null) LText(subtitle),
+              ],
+            )
+          : subtitle == null
+              ? null
+              : LText(subtitle),
+      trailing: section == null && (value == null || stackValue)
+          ? null
+          : Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (value != null && !stackValue)
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 150),
+                    child: LText(
+                      value,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: muted, fontSize: 15),
+                    ),
+                  ),
+                if (section != null) ...[
+                  const SizedBox(width: 2),
+                  Icon(Icons.chevron_right, size: 20, color: muted),
+                ],
+              ],
             ),
-          if (section != null) ...[
-            const SizedBox(width: 2),
-            Icon(Icons.chevron_right, size: 20, color: muted),
-          ],
-        ],
-      ),
       onTap: section == null ? onTap : () => setState(() => _section = section),
     );
   }

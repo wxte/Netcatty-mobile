@@ -107,7 +107,10 @@ class _ContextMenuRoute<T> extends PopupRoute<T> {
         CustomMultiChildLayout(
           delegate: _ContextMenuLayout(
             anchor: anchor,
-            padding: MediaQuery.paddingOf(context),
+            padding: MediaQuery.paddingOf(context).copyWith(
+              bottom: math.max(MediaQuery.paddingOf(context).bottom,
+                  MediaQuery.viewInsetsOf(context).bottom),
+            ),
           ),
           children: [
             LayoutId(
@@ -129,7 +132,8 @@ class _ContextMenuRoute<T> extends PopupRoute<T> {
                           ),
                         ],
                       ),
-                      child: preview,
+                      child:
+                          SingleChildScrollView(primary: false, child: preview),
                     ),
                   ),
                 ),
@@ -166,35 +170,50 @@ class _ContextMenuLayout extends MultiChildLayoutDelegate {
 
   @override
   void performLayout(Size size) {
-    final available = size.width - _margin * 2;
-    // Narrow grid cards get a wider preview so the details fit.
-    final previewWidth = math.min(math.max(anchor.width, 300.0), available);
+    final left = padding.left + _margin;
+    final right = size.width - padding.right - _margin;
+    final top = padding.top + 8;
+    final bottom = size.height - padding.bottom - 8;
+    final width = math.max(0.0, right - left);
+    final height = math.max(0.0, bottom - top);
+    // A landscape phone has room beside the preview, but not below it.
+    final beside = width >= 510 && height < 480;
+    final menuWidth = math.min(250.0, width);
+    final previewWidth = math.min(
+      math.max(anchor.width, 300.0),
+      beside ? width - menuWidth - _gap : width,
+    );
     final previewSize = layoutChild(
       _Slot.preview,
-      BoxConstraints.tightFor(width: previewWidth),
+      BoxConstraints(
+        minWidth: previewWidth,
+        maxWidth: previewWidth,
+        maxHeight: beside ? height : height * .38,
+      ),
     );
     final menuSize = layoutChild(
       _Slot.menu,
-      BoxConstraints.tightFor(width: math.min(250.0, available)),
+      BoxConstraints(
+        minWidth: menuWidth,
+        maxWidth: menuWidth,
+        maxHeight:
+            beside ? height : math.max(0, height - previewSize.height - _gap),
+      ),
     );
-    final top = padding.top + 8;
-    final bottom = size.height - padding.bottom - 8;
-    final total = previewSize.height + _gap + menuSize.height;
-    final previewLeft = anchor.left
-        .clamp(_margin, math.max(_margin, size.width - _margin - previewWidth))
-        .toDouble();
-    var previewTop = anchor.top;
-    if (previewTop + total > bottom) previewTop = bottom - total;
-    if (previewTop < top) previewTop = top;
-    positionChild(_Slot.preview, Offset(previewLeft, previewTop));
-    final menuLeft = previewLeft
-        .clamp(
-            _margin, math.max(_margin, size.width - _margin - menuSize.width))
-        .toDouble();
+    final totalHeight = beside
+        ? math.max(menuSize.height, previewSize.height)
+        : previewSize.height + _gap + menuSize.height;
+    final totalWidth = beside ? previewWidth + _gap + menuWidth : previewWidth;
+    final x =
+        anchor.left.clamp(left, math.max(left, right - totalWidth)).toDouble();
+    final y =
+        anchor.top.clamp(top, math.max(top, bottom - totalHeight)).toDouble();
+    positionChild(_Slot.preview, Offset(x, y));
     positionChild(
-      _Slot.menu,
-      Offset(menuLeft, previewTop + previewSize.height + _gap),
-    );
+        _Slot.menu,
+        beside
+            ? Offset(x + previewWidth + _gap, y)
+            : Offset(x, y + previewSize.height + _gap));
   }
 
   @override
@@ -233,8 +252,8 @@ class _ContextMenuPanel<T> extends StatelessWidget {
         InkWell(
           key: ValueKey('context-menu-${action.value}'),
           onTap: () => Navigator.pop(context, action.value),
-          child: SizedBox(
-            height: 48,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
             child: Row(
               children: [
                 const SizedBox(width: 16),
@@ -243,7 +262,7 @@ class _ContextMenuPanel<T> extends StatelessWidget {
                 Expanded(
                   child: LText(
                     action.label,
-                    maxLines: 1,
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 16, color: color),
                   ),
@@ -260,7 +279,10 @@ class _ContextMenuPanel<T> extends StatelessWidget {
       shadowColor: Colors.black.withValues(alpha: dark ? 0.5 : 0.2),
       borderRadius: BorderRadius.circular(16),
       clipBehavior: Clip.antiAlias,
-      child: Column(mainAxisSize: MainAxisSize.min, children: rows),
+      child: SingleChildScrollView(
+        primary: false,
+        child: Column(mainAxisSize: MainAxisSize.min, children: rows),
+      ),
     );
   }
 }

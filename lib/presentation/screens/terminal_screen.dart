@@ -44,6 +44,7 @@ class TerminalScreen extends ConsumerStatefulWidget {
 
 class _TerminalScreenState extends ConsumerState<TerminalScreen> {
   var _split = false;
+  (String, String)? _splitPair;
   StreamSubscription<bool>? _pictureInPictureSubscription;
   final _keyboard = _TerminalKeyboardBridge();
 
@@ -105,8 +106,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
       ...state.sessions.map((value) => value.host),
       ...state.pendingConnections.map((value) => value.host),
     ];
-    return SafeArea(
-      child: Stack(
+    Widget layout(BuildContext context, BoxConstraints bounds) {
+      return Stack(
         children: [
           Positioned.fill(
             child: Column(
@@ -154,7 +155,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                                           'pending-terminal-tab-${pending.id}',
                                         ),
                                         padding: const EdgeInsets.symmetric(
-                                          vertical: 7,
+                                          vertical: 4,
                                           horizontal: 2,
                                         ),
                                         child: InputChip(
@@ -174,10 +175,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                                                     strokeWidth: 2,
                                                   ),
                                                 ),
-                                          label: LText(
-                                            duplicateCount > 1
-                                                ? '${host.label} #$occurrence'
-                                                : host.label,
+                                          label: ConstrainedBox(
+                                            constraints: BoxConstraints(
+                                                maxWidth:
+                                                    (bounds.maxWidth * .32)
+                                                        .clamp(84, 174)),
+                                            child: LText(
+                                              duplicateCount > 1
+                                                  ? '${host.label} #$occurrence'
+                                                  : host.label,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
                                           ),
                                           onPressed: () => ref
                                               .read(
@@ -204,11 +213,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                                       index: index,
                                       child: Padding(
                                         padding: const EdgeInsets.symmetric(
-                                          vertical: 7,
+                                          vertical: 4,
                                           horizontal: 2,
                                         ),
                                         child: InputChip(
-                                          selected: state.activeIndex == index,
+                                          selected: selectedPending == null &&
+                                              state.activeIndex == index,
                                           showCheckmark: false,
                                           avatar: Icon(
                                             session.connected
@@ -219,10 +229,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                                                 ? Colors.greenAccent
                                                 : Colors.orangeAccent,
                                           ),
-                                          label: LText(
-                                            duplicateCount > 1
-                                                ? '${session.host.label} #$occurrence'
-                                                : session.host.label,
+                                          label: ConstrainedBox(
+                                            constraints: BoxConstraints(
+                                                maxWidth:
+                                                    (bounds.maxWidth * .32)
+                                                        .clamp(84, 174)),
+                                            child: LText(
+                                              duplicateCount > 1
+                                                  ? '${session.host.label} #$occurrence'
+                                                  : session.host.label,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
                                           ),
                                           onPressed: () => ref
                                               .read(
@@ -304,52 +322,89 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                                         customBackground && !pictureInPicture,
                                   );
                                 }
-                                final secondIndex = (state.activeIndex + 1) %
-                                    state.sessions.length;
-                                final children = [
-                                  Expanded(
-                                    child: _TerminalPane(
-                                      key: ValueKey(state.active!.id),
-                                      session: state.active!,
-                                      fontSize: settings.terminalFontSize,
-                                      secureKeyboard:
-                                          settings.terminalSecureKeyboard,
-                                      tapToKeyboard:
-                                          settings.terminalTapToKeyboard,
-                                      imeSuggestions:
-                                          settings.terminalImeSuggestions,
-                                      keyboard: _keyboard,
-                                      pictureInPicture: false,
-                                      transparentBackground: customBackground,
+                                final active = state.active!;
+                                final saved = _splitPair;
+                                final keepOrder = saved != null &&
+                                    (saved.$1 == active.id ||
+                                        saved.$2 == active.id) &&
+                                    state.sessions
+                                        .any((s) => s.id == saved.$1) &&
+                                    state.sessions.any((s) => s.id == saved.$2);
+                                final first = keepOrder
+                                    ? state.sessions
+                                        .firstWhere((s) => s.id == saved.$1)
+                                    : active;
+                                final second = keepOrder
+                                    ? state.sessions
+                                        .firstWhere((s) => s.id == saved.$2)
+                                    : state.sessions[(state.activeIndex + 1) %
+                                        state.sessions.length];
+                                if (!keepOrder) {
+                                  _splitPair = (first.id, second.id);
+                                }
+                                // Keep the panes in place while the keyboard
+                                // animates. Only a rotation changes the axis.
+                                final horizontal =
+                                    MediaQuery.orientationOf(context) ==
+                                        Orientation.landscape;
+                                Widget pane(ActiveTerminalSession session) {
+                                  final selected = identical(active, session);
+                                  return Expanded(
+                                    key: ValueKey(session.id),
+                                    child: DecoratedBox(
+                                      position: DecorationPosition.foreground,
+                                      decoration: BoxDecoration(
+                                        border: Border.all(
+                                          color: selected
+                                              ? Theme.of(context)
+                                                  .colorScheme
+                                                  .primary
+                                              : Colors.transparent,
+                                          width: 1.5,
+                                        ),
+                                      ),
+                                      child: _TerminalPane(
+                                        session: session,
+                                        fontSize: settings.terminalFontSize,
+                                        secureKeyboard:
+                                            settings.terminalSecureKeyboard,
+                                        tapToKeyboard:
+                                            settings.terminalTapToKeyboard,
+                                        imeSuggestions:
+                                            settings.terminalImeSuggestions,
+                                        keyboard: selected ? _keyboard : null,
+                                        pictureInPicture: false,
+                                        transparentBackground: customBackground,
+                                        onFocused: selected
+                                            ? null
+                                            : () => _focusSplitPane(
+                                                active, session),
+                                      ),
                                     ),
-                                  ),
-                                  const Divider(height: 1, thickness: 1),
-                                  Expanded(
-                                    child: _TerminalPane(
-                                      key: ValueKey(
-                                          state.sessions[secondIndex].id),
-                                      session: state.sessions[secondIndex],
-                                      fontSize: settings.terminalFontSize,
-                                      secureKeyboard:
-                                          settings.terminalSecureKeyboard,
-                                      tapToKeyboard:
-                                          settings.terminalTapToKeyboard,
-                                      imeSuggestions:
-                                          settings.terminalImeSuggestions,
-                                      pictureInPicture: false,
-                                      transparentBackground: customBackground,
-                                    ),
-                                  ),
-                                ];
-                                return constraints.maxWidth >
-                                        constraints.maxHeight
-                                    ? Row(children: children)
-                                    : Column(children: children);
+                                  );
+                                }
+
+                                return Flex(
+                                  direction: horizontal
+                                      ? Axis.horizontal
+                                      : Axis.vertical,
+                                  children: [
+                                    pane(first),
+                                    if (horizontal)
+                                      const VerticalDivider(
+                                          width: 1, thickness: 1)
+                                    else
+                                      const Divider(height: 1, thickness: 1),
+                                    pane(second),
+                                  ],
+                                );
                               },
                             ),
                 ),
                 if (visibleSession != null && !pictureInPicture)
                   TerminalSpecialKeys(
+                    key: ObjectKey(visibleSession),
+                    compact: bounds.maxHeight < 300,
                     keyboardOpen: _keyboard.open,
                     onShowKeyboard: _keyboard.show,
                     order: settings.terminalQuickKeys,
@@ -408,7 +463,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                         .state = !fullscreen,
                     split: _split,
                     onSplit: state.sessions.length > 1
-                        ? () => setState(() => _split = !_split)
+                        ? () => setState(() {
+                              _split = !_split;
+                              _splitPair = null;
+                            })
                         : null,
                     transparentBackground: customBackground,
                   ),
@@ -438,8 +496,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
               ),
             ),
         ],
-      ),
-    );
+      );
+    }
+
+    return SafeArea(child: LayoutBuilder(builder: layout));
+  }
+
+  // Route keyboard input, shortcuts and Catty to the same pane while
+  // keeping both panes where they were when the user tapped.
+  void _focusSplitPane(
+      ActiveTerminalSession active, ActiveTerminalSession target) {
+    if (!mounted || !_split) return;
+    final latest = ref.read(sessionControllerProvider);
+    if (!identical(latest.visibleSession, active)) return;
+    final index = latest.sessions.indexOf(target);
+    if (index < 0) return;
+    ref.read(sessionControllerProvider.notifier).activate(index);
   }
 
   Future<void> _togglePictureInPicture(
@@ -490,7 +562,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
           context: context,
           builder: (context) => AlertDialog(
             icon: const Icon(Icons.warning_amber_outlined),
-            title: const LText('关闭 SSH 标签页？'),
+            scrollable: true,
+            title: const LText('关闭终端标签页？'),
             content: LText(
               '将断开 ${session.host.label} '
               '(${session.host.username}@${session.host.hostname}) 的当前会话。',

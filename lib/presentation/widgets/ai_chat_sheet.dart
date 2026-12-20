@@ -12,6 +12,7 @@ import '../../infrastructure/ai/ai_workspace.dart';
 import '../localization/localized_widgets.dart';
 import 'ai_approval.dart';
 import 'ai_markdown.dart';
+import 'ai_panel.dart';
 import 'ai_session_picker.dart';
 
 class AiChatSheet extends StatefulWidget {
@@ -98,6 +99,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
   bool? _effortConfirmed;
   final _input = TextEditingController();
   final _scroll = ScrollController();
+  bool _readingHistory = false;
   var _sending = false;
   String? _error;
   String _partial = '', _summary = '';
@@ -173,7 +175,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
         ..addAll(conversation.messages);
       _summary = conversation.summary;
     });
-    _scrollToBottom();
+    _scrollToBottom(force: true);
   }
 
   String _filter(String text) {
@@ -217,6 +219,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
   @override
   void initState() {
     super.initState();
+    _scroll.addListener(_trackReading);
     final initialMessages = widget.initialMessages;
     _messages = initialMessages.length <= maxAiChatHistoryMessages
         ? [...initialMessages]
@@ -379,7 +382,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
       _partial = '';
       _error = null;
     });
-    _scrollToBottom();
+    _scrollToBottom(force: true);
     try {
       await _compact(token);
       token.check();
@@ -744,9 +747,22 @@ class _AiChatSheetState extends State<AiChatSheet> {
     }
   }
 
-  void _scrollToBottom() {
+  void _trackReading() {
+    if (!_scroll.hasClients) return;
+    final reading = _scroll.position.extentBefore > 84;
+    if (reading != _readingHistory) setState(() => _readingHistory = reading);
+  }
+
+  void _scrollToBottom({bool force = false}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_scroll.hasClients) return;
+      if (!_scroll.hasClients || !mounted || (!force && _readingHistory)) {
+        return;
+      }
+      if (MediaQuery.disableAnimationsOf(context) ||
+          !TickerMode.valuesOf(context).enabled) {
+        _scroll.jumpTo(_scroll.position.minScrollExtent);
+        return;
+      }
       unawaited(
         _scroll.animateTo(
           _scroll.position.minScrollExtent,
@@ -783,6 +799,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
     if (!clear || !mounted) return;
     setState(() {
       _messages.clear();
+      _readingHistory = false;
       _contextOverride = null;
       _panelHistory.remove(_group?.key ?? '');
       _effortConfirmed = null;
@@ -1052,10 +1069,10 @@ class _AiChatSheetState extends State<AiChatSheet> {
                 constraints.maxHeight < 248 || (compact && _error != null);
             return Column(
               children: [
-                GestureDetector(
-                  key: const ValueKey('ai-resize-handle'),
-                  behavior: HitTestBehavior.opaque,
-                  onVerticalDragUpdate: widget.onResize,
+                ResizableAiPanel.handle(
+                  context,
+                  onResize: widget.onResize,
+                  onMinimize: widget.onMinimize,
                   child: Column(children: [
                     const SizedBox(height: 8),
                     Container(
@@ -1065,7 +1082,11 @@ class _AiChatSheetState extends State<AiChatSheet> {
                             color:
                                 colors.onSurfaceVariant.withValues(alpha: .35),
                             borderRadius: BorderRadius.circular(99))),
-                    _buildHeader(context, compact),
+                    _buildHeader(
+                        context,
+                        compact ||
+                            constraints.maxWidth < 365 ||
+                            MediaQuery.textScalerOf(context).scale(16) > 20),
                     if (_group case final group? when !compact)
                       SizedBox(
                         height: 38,
@@ -1105,85 +1126,76 @@ class _AiChatSheetState extends State<AiChatSheet> {
                 ),
                 const Divider(height: 1),
                 Expanded(
-                  child: _messages.isEmpty
-                      ? _buildEmptyState(context)
-                      : ListView.builder(
-                          key: const ValueKey('ai-chat-message-list'),
-                          controller: _scroll,
-                          reverse: true,
-                          padding: const EdgeInsets.fromLTRB(16, 16, 16, 20),
-                          itemCount: _messages.length + (_sending ? 1 : 0),
-                          itemBuilder: (context, index) {
-                            if (_sending && index == 0) {
-                              if (_agentRunning) {
-                                return _AgentRunBubble(
-                                  steps: _liveSteps,
-                                  awaiting: _awaitingStep,
-                                  onDecision: _decide,
-                                );
-                              }
-                              return _partial.isEmpty
-                                  ? const _ThinkingBubble()
-                                  : _MessageBubble(
-                                      message: AiChatMessage(
-                                          role: AiChatRole.assistant,
-                                          content: _partial));
+                  child: Stack(fit: StackFit.expand, children: [
+                    if (_messages.isEmpty)
+                      _buildEmptyState(context)
+                    else
+                      ListView.builder(
+                        key: const ValueKey('ai-chat-message-list'),
+                        controller: _scroll,
+                        keyboardDismissBehavior:
+                            ScrollViewKeyboardDismissBehavior.onDrag,
+                        reverse: true,
+                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 20),
+                        itemCount: _messages.length + (_sending ? 1 : 0),
+                        itemBuilder: (context, index) {
+                          if (_sending && index == 0) {
+                            if (_agentRunning) {
+                              return _AgentRunBubble(
+                                steps: _liveSteps,
+                                awaiting: _awaitingStep,
+                                onDecision: _decide,
+                              );
                             }
-                            final offset = _sending ? index - 1 : index;
-                            final message =
-                                _messages[_messages.length - 1 - offset];
-                            return _MessageBubble(
-                              message: message,
-                              onPaste: message.command == null
-                                  ? null
-                                  : () =>
-                                      _handleCommand(message.command!, false),
-                              onExecute: message.command == null
-                                  ? null
-                                  : () =>
-                                      _handleCommand(message.command!, true),
-                            );
-                          },
-                        ),
-                ),
-                if (_error != null)
-                  Container(
-                    key: const ValueKey('ai-chat-error'),
-                    width: double.infinity,
-                    margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: colors.errorContainer,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(Icons.error_outline,
-                            color: colors.onErrorContainer),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: ConstrainedBox(
-                            constraints:
-                                BoxConstraints(maxHeight: compact ? 42 : 88),
-                            child: SingleChildScrollView(
-                              child: LText(
-                                _error!,
-                                style:
-                                    TextStyle(color: colors.onErrorContainer),
-                              ),
-                            ),
+                            return _partial.isEmpty
+                                ? const _ThinkingBubble()
+                                : _MessageBubble(
+                                    message: AiChatMessage(
+                                        role: AiChatRole.assistant,
+                                        content: _partial));
+                          }
+                          final offset = _sending ? index - 1 : index;
+                          final message =
+                              _messages[_messages.length - 1 - offset];
+                          return _MessageBubble(
+                            message: message,
+                            onPaste: message.command == null
+                                ? null
+                                : () => _handleCommand(message.command!, false),
+                            onExecute: message.command == null
+                                ? null
+                                : () => _handleCommand(message.command!, true),
+                          );
+                        },
+                      ),
+                    if (_error != null && compact)
+                      Align(
+                          alignment: Alignment.bottomCenter,
+                          child: _errorMessage(colors, compact))
+                    else if (_readingHistory)
+                      Positioned(
+                        right: 12,
+                        bottom: 8,
+                        child: Material(
+                          elevation: 3,
+                          color: colors.surface,
+                          shape: const CircleBorder(),
+                          child: IconButton(
+                            key: const ValueKey('ai-jump-latest'),
+                            tooltip: localized(
+                                _awaitingStep == null ? '回到最新消息' : '待确认'),
+                            onPressed: () => _scrollToBottom(force: true),
+                            icon: Icon(
+                                _awaitingStep == null
+                                    ? Icons.arrow_downward
+                                    : Icons.pan_tool_outlined,
+                                color: colors.primary),
                           ),
                         ),
-                        IconButton(
-                          tooltip: localized('关闭'),
-                          visualDensity: VisualDensity.compact,
-                          onPressed: () => setState(() => _error = null),
-                          icon: const Icon(Icons.close, size: 18),
-                        ),
-                      ],
-                    ),
-                  ),
+                      ),
+                  ]),
+                ),
+                if (_error != null && !compact) _errorMessage(colors, compact),
                 _buildComposer(context,
                     compact: compact, collapseOptions: collapseOptions),
               ],
@@ -1193,6 +1205,41 @@ class _AiChatSheetState extends State<AiChatSheet> {
       ),
     );
   }
+
+  Widget _errorMessage(ColorScheme colors, bool compact) => Container(
+        key: const ValueKey('ai-chat-error'),
+        width: double.infinity,
+        margin: EdgeInsets.fromLTRB(12, 0, 12, compact ? 0 : 8),
+        padding:
+            EdgeInsets.symmetric(horizontal: 12, vertical: compact ? 0 : 8),
+        decoration: BoxDecoration(
+          color: colors.errorContainer,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.error_outline, color: colors.onErrorContainer),
+            const SizedBox(width: 8),
+            Expanded(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: compact ? 42 : 88),
+                child: SingleChildScrollView(
+                  child: LText(
+                    _error!,
+                    style: TextStyle(color: colors.onErrorContainer),
+                  ),
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: localized('关闭'),
+              visualDensity: VisualDensity.compact,
+              onPressed: () => setState(() => _error = null),
+              icon: const Icon(Icons.close, size: 18),
+            ),
+          ],
+        ),
+      );
 
   Widget _buildHeader(BuildContext context, bool compact) => Padding(
         padding: compact
@@ -1293,12 +1340,20 @@ class _AiChatSheetState extends State<AiChatSheet> {
                   ),
               ],
             ),
-            IconButton(
-              key: const ValueKey('ai-chat-new'),
-              tooltip: localized('新对话'),
-              onPressed: _sending ? null : _newChat,
-              icon: const Icon(Icons.add_comment_outlined),
-            ),
+            if (MediaQuery.viewInsetsOf(context).bottom > 0 && !_sending)
+              IconButton(
+                key: const ValueKey('ai-hide-keyboard'),
+                tooltip: localized('收起键盘'),
+                onPressed: () => FocusScope.of(context).unfocus(),
+                icon: const Icon(Icons.keyboard_hide_outlined),
+              )
+            else
+              IconButton(
+                key: const ValueKey('ai-chat-new'),
+                tooltip: localized('新对话'),
+                onPressed: _sending ? null : _newChat,
+                icon: const Icon(Icons.add_comment_outlined),
+              ),
             if (widget.onMinimize != null)
               IconButton(
                 key: const ValueKey('ai-chat-minimize'),
@@ -1317,6 +1372,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
       );
 
   Widget _buildEmptyState(BuildContext context) => ListView(
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         padding: const EdgeInsets.fromLTRB(24, 28, 24, 16),
         children: [
           Icon(
@@ -1384,7 +1440,9 @@ class _AiChatSheetState extends State<AiChatSheet> {
   Widget _buildComposer(BuildContext context,
           {required bool compact, required bool collapseOptions}) =>
       Container(
-        padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+        padding: compact
+            ? const EdgeInsets.symmetric(horizontal: 10, vertical: 4)
+            : const EdgeInsets.fromLTRB(12, 10, 12, 12),
         decoration: BoxDecoration(
           color: Theme.of(context).colorScheme.surface,
           border: Border(
@@ -1419,12 +1477,21 @@ class _AiChatSheetState extends State<AiChatSheet> {
                     key: const ValueKey('ai-chat-input'),
                     controller: _input,
                     enabled: !_sending,
+                    smartQuotesType: SmartQuotesType.disabled,
+                    smartDashesType: SmartDashesType.disabled,
                     minLines: 1,
-                    maxLines: compact ? 2 : 4,
+                    maxLines: collapseOptions
+                        ? 1
+                        : compact
+                            ? 2
+                            : 4,
+                    keyboardType: TextInputType.multiline,
                     textInputAction: TextInputAction.newline,
                     decoration: LInputDecoration(
+                      isDense: compact,
                       hintText:
                           _group == null ? '向 Catty 询问当前服务器…' : '用 T1、T2 指定终端…',
+                      hintMaxLines: 1,
                       filled: true,
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(16),
@@ -1640,7 +1707,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
     bool fitLabel = false,
   }) =>
       Container(
-        height: 40,
+        height: 44,
         padding: const EdgeInsets.symmetric(horizontal: 6),
         decoration: BoxDecoration(
           border: Border.all(color: Theme.of(context).dividerColor),

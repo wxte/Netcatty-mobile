@@ -8,6 +8,75 @@ import 'package:netcatty_mobile/presentation/widgets/sftp_editor.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  testWidgets(
+      'iPhone editor fits the keyboard and protects changed text on exit',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final repo = await VaultRepository.open();
+    final view = tester.view;
+    view.devicePixelRatio = 1;
+    view.physicalSize = const Size(320, 568);
+    addTearDown(view.reset);
+    var saves = 0;
+    await tester.pumpWidget(ProviderScope(
+        overrides: [vaultRepositoryProvider.overrideWithValue(repo)],
+        child: MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: Scaffold(
+                body: Builder(
+                    builder: (context) => TextButton(
+                        onPressed: () =>
+                            Navigator.of(context).push(MaterialPageRoute<void>(
+                                builder: (_) => SftpEditor(
+                                    name: 'very-long-server-file.conf',
+                                    content: 'test',
+                                    onSave: (value) async {
+                                      expect(value, 'modified');
+                                      if (++saves == 1) {
+                                        throw StateError('write failed');
+                                      }
+                                    }))),
+                        child: const Text('open')))))));
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('更多编辑操作'), findsOneWidget);
+    final editor = find.byKey(const ValueKey('sftp-editor-field'));
+    expect(tester.widget<TextField>(editor).smartQuotesType,
+        SmartQuotesType.disabled);
+    await tester.enterText(editor, 'modified');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('editor-search-toggle')));
+    await tester.pumpAndSettle();
+    view.physicalSize = const Size(812, 375);
+    view.padding = const FakeViewPadding(left: 44, right: 44);
+    view.viewInsets = const FakeViewPadding(bottom: 205);
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(find.byKey(const ValueKey('editor-zoom-area'))).dx,
+        greaterThanOrEqualTo(44));
+    expect(tester.getTopLeft(editor).dy, lessThan(140));
+    await tester.tap(find.byTooltip('收起键盘'));
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isFalse);
+    view.viewInsets = const FakeViewPadding();
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('editor-search-field')), findsNothing);
+    expect(find.text('modified'), findsOneWidget);
+    for (var i = 0; i < 2; i++) {
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('保存并关闭'));
+      await tester.pumpAndSettle();
+      if (i == 0) {
+        expect(find.text('modified'), findsOneWidget);
+        expect(find.textContaining('write failed'), findsOneWidget);
+      }
+    }
+    expect(saves, 2);
+    expect(find.text('open'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
   for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
     for (final scale in [1.0, 1.8]) {
       testWidgets('gutter follows actual $platform layout at scale $scale',

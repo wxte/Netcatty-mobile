@@ -1,4 +1,17 @@
 const englishTranslations = <String, String>{
+  '清除搜索': 'Clear search',
+  '没有匹配的主机': 'No matching hosts',
+  '请更换关键词或分组。': 'Try a different search or group.',
+  '清除筛选': 'Clear filters',
+  '复制 IP 失败，请重试': 'Could not copy the IP. Try again.',
+  '保存并关闭': 'Save and close',
+  '更多编辑操作': 'More editing actions',
+  '保存未完成的修改？': 'Save changes before closing?',
+  '关闭终端标签页？': 'Close terminal tab?',
+  '显示终端工具': 'Show terminal tools',
+  '显示快捷键': 'Show shortcut keys',
+  '回到最新消息': 'Jump to latest message',
+  '复制失败，请重试': 'Could not copy. Try again.',
   '选择终端': 'Select terminals',
   '所选终端沿用当前权限。收起后保留分组和对话，关闭 Catty 后清除。':
       'Selected terminals share your current permissions. Minimizing keeps the group and conversation. Closing Catty clears them.',

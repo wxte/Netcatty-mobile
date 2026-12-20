@@ -31,7 +31,9 @@ class CattyPanelHostState extends State<CattyPanelHost> {
   Completer<void>? _closed;
   bool _expanded = false;
   String _status = 'idle';
-  Offset? _position;
+  // Fractions of the usable viewport survive keyboard changes and rotation.
+  Offset _dock = const Offset(1, .55);
+  bool _dragging = false;
 
   Future<void> open(Widget panel) {
     if (_panel == null) {
@@ -52,7 +54,10 @@ class CattyPanelHostState extends State<CattyPanelHost> {
   void restore() {
     if (!mounted || _panel == null || _expanded) return;
     FocusManager.instance.primaryFocus?.unfocus();
-    setState(() => _expanded = true);
+    setState(() {
+      _expanded = true;
+      _dragging = false;
+    });
   }
 
   void status(String kind) {
@@ -92,8 +97,16 @@ class CattyPanelHostState extends State<CattyPanelHost> {
           children: [
             ExcludeFocus(
               excluding: _expanded,
-              child:
-                  ExcludeSemantics(excluding: _expanded, child: widget.child),
+              // Typing in Catty should not resize the SSH pty behind it.
+              child: MediaQuery(
+                data: _expanded
+                    ? MediaQuery.of(context).copyWith(
+                        padding: MediaQuery.viewPaddingOf(context),
+                        viewInsets: EdgeInsets.zero)
+                    : MediaQuery.of(context),
+                child:
+                    ExcludeSemantics(excluding: _expanded, child: widget.child),
+              ),
             ),
             if (_panel != null)
               Offstage(
@@ -124,7 +137,9 @@ class CattyPanelHostState extends State<CattyPanelHost> {
   Widget _restoreButton(BuildContext context) {
     final media = MediaQuery.of(context);
     final colors = Theme.of(context).colorScheme;
-    const width = 118.0, height = 46.0;
+    final width =
+        (media.textScaler.scale(13) * 6.2 + 44).clamp(118.0, 180.0).toDouble();
+    const height = 46.0;
     final left = media.padding.left + 8;
     final top = media.padding.top + 8;
     final right =
@@ -135,10 +150,15 @@ class CattyPanelHostState extends State<CattyPanelHost> {
             height -
             8 -
             math.max(media.viewInsets.bottom, media.padding.bottom + 72));
-    final position = Offset(
-      (_position?.dx ?? right).clamp(left, right),
-      (_position?.dy ?? bottom - 64).clamp(top, bottom),
-    );
+    final dx = right - left;
+    final dy = bottom - top;
+    void snapToEdge() {
+      setState(() {
+        _dock = Offset(_dock.dx < .5 ? 0 : 1, _dock.dy);
+        _dragging = false;
+      });
+    }
+
     final (icon, label) = switch (_status) {
       'running' => (Icons.hourglass_top, localized('处理中')),
       'approval' => (Icons.pan_tool_outlined, localized('待确认')),
@@ -146,13 +166,26 @@ class CattyPanelHostState extends State<CattyPanelHost> {
       'failed' => (Icons.error_outline, localized('出错')),
       _ => (Icons.auto_awesome, 'Catty'),
     };
-    return Positioned(
-      left: position.dx,
-      top: position.dy,
+    return AnimatedPositioned(
+      duration:
+          _dragging || media.disableAnimations || media.viewInsets.bottom > 0
+              ? Duration.zero
+              : const Duration(milliseconds: 180),
+      curve: Curves.easeOutCubic,
+      left: left + _dock.dx * dx,
+      top: top + _dock.dy * dy,
       width: width,
       height: height,
       child: GestureDetector(
-        onPanUpdate: (d) => setState(() => _position = position + d.delta),
+        onPanStart: (_) => setState(() => _dragging = true),
+        onPanUpdate: (d) => setState(() {
+          _dock = Offset(
+            dx == 0 ? _dock.dx : (_dock.dx + d.delta.dx / dx).clamp(0.0, 1.0),
+            dy == 0 ? _dock.dy : (_dock.dy + d.delta.dy / dy).clamp(0.0, 1.0),
+          );
+        }),
+        onPanEnd: (_) => snapToEdge(),
+        onPanCancel: snapToEdge,
         child: Material(
           elevation: 5,
           color: colors.primaryContainer,

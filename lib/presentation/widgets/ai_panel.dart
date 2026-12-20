@@ -34,12 +34,58 @@ Future<bool> confirmAiRisk(BuildContext context, AiWorkspace workspace) async {
 class ResizableAiPanel extends StatefulWidget {
   const ResizableAiPanel({super.key, required this.builder});
   final Widget Function(GestureDragUpdateCallback onResize) builder;
+
+  /// Only the header owns the drag. Scrolling text or moving a selection
+  /// in the conversation must never minimize a running task.
+  static Widget handle(
+    BuildContext context, {
+    required Widget child,
+    GestureDragUpdateCallback? onResize,
+    VoidCallback? onMinimize,
+  }) {
+    final panel = context.findAncestorStateOfType<_ResizableAiPanelState>();
+    return GestureDetector(
+      key: const ValueKey('ai-resize-handle'),
+      behavior: HitTestBehavior.opaque,
+      onVerticalDragStart: panel?._startDrag,
+      onVerticalDragUpdate: onResize,
+      onVerticalDragEnd: panel == null
+          ? null
+          : (details) => panel._endDrag(details, onMinimize),
+      child: child,
+    );
+  }
+
   @override
   State<ResizableAiPanel> createState() => _ResizableAiPanelState();
 }
 
 class _ResizableAiPanelState extends State<ResizableAiPanel> {
   double _extent = .9;
+  double _beforeDrag = .9;
+  double _travel = 0;
+  bool _dragWithKeyboard = false;
+
+  void _startDrag(DragStartDetails details) {
+    _beforeDrag = _extent;
+    _travel = 0;
+    _dragWithKeyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
+  }
+
+  void _endDrag(DragEndDetails details, VoidCallback? minimize) {
+    if (_dragWithKeyboard) {
+      if (_travel > 20) FocusManager.instance.primaryFocus?.unfocus();
+      return;
+    }
+    final flick = (details.primaryVelocity ?? 0) > 850 && _travel > 44;
+    final pull =
+        _travel > (MediaQuery.sizeOf(context).height * .38).clamp(124, 300);
+    if (minimize != null && (pull || flick)) {
+      setState(() => _extent = _beforeDrag);
+      minimize();
+    }
+  }
+
   @override
   Widget build(BuildContext context) => Padding(
         padding:
@@ -57,6 +103,8 @@ class _ResizableAiPanelState extends State<ResizableAiPanel> {
                       borderRadius: BorderRadius.vertical(
                           top: Radius.circular(_extent >= 1 ? 0 : 24)),
                       child: widget.builder((details) {
+                        _travel += details.delta.dy;
+                        if (_dragWithKeyboard) return;
                         if (constraints.maxHeight <= 0) return;
                         setState(() => _extent =
                             (_extent - details.delta.dy / constraints.maxHeight)

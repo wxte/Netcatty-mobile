@@ -20,6 +20,11 @@ class GitHubManualConfig extends StatelessWidget {
         children: [
           TextField(
               controller: resourceId,
+              textInputAction: TextInputAction.next,
+              autocorrect: false,
+              enableSuggestions: false,
+              smartQuotesType: SmartQuotesType.disabled,
+              smartDashesType: SmartDashesType.disabled,
               decoration: LInputDecoration(labelText: 'Gist ID（通常自动识别）')),
           const SizedBox(height: 20),
           TextField(

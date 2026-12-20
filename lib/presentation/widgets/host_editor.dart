@@ -140,13 +140,19 @@ class _HostEditorState extends ConsumerState<HostEditor> {
           icon: const Icon(Icons.close),
         ),
         title: LText(widget.host == null ? '新建连接' : '编辑连接'),
-        actions: [TextButton(onPressed: _save, child: const LText('保存'))],
+        actions: [
+          if (MediaQuery.viewInsetsOf(context).bottom > 0)
+            IconButton(
+              tooltip: localized('收起键盘'),
+              onPressed: () => FocusScope.of(context).unfocus(),
+              icon: const Icon(Icons.keyboard_hide_outlined),
+            ),
+          TextButton(onPressed: _save, child: const LText('保存')),
+        ],
       ),
       body: Form(
         key: _form,
-        child: ListView(
-          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+        child: _HostFormBody(
           children: [
             SegmentedButton<HostProtocol>(
               segments: const [
@@ -177,12 +183,16 @@ class _HostEditorState extends ConsumerState<HostEditor> {
             _section('基本信息'),
             TextFormField(
               controller: label,
+              textInputAction: TextInputAction.next,
               decoration: LInputDecoration(labelText: '名称'),
               validator: _required,
             ),
             const SizedBox(height: 12),
             TextFormField(
               controller: hostname,
+              textInputAction: TextInputAction.next,
+              autocorrect: false,
+              enableSuggestions: false,
               decoration: LInputDecoration(labelText: '主机名 / IP'),
               keyboardType: TextInputType.url,
               validator: _required,
@@ -194,6 +204,9 @@ class _HostEditorState extends ConsumerState<HostEditor> {
                   flex: 2,
                   child: TextFormField(
                     controller: username,
+                    textInputAction: TextInputAction.next,
+                    autocorrect: false,
+                    enableSuggestions: false,
                     decoration: LInputDecoration(labelText: '用户名'),
                     validator: _required,
                   ),
@@ -202,6 +215,7 @@ class _HostEditorState extends ConsumerState<HostEditor> {
                 Expanded(
                   child: TextFormField(
                     controller: port,
+                    textInputAction: TextInputAction.next,
                     decoration: LInputDecoration(labelText: '端口'),
                     keyboardType: TextInputType.number,
                     validator: _validPort,
@@ -212,6 +226,7 @@ class _HostEditorState extends ConsumerState<HostEditor> {
             const SizedBox(height: 12),
             TextFormField(
               controller: group,
+              textInputAction: TextInputAction.next,
               decoration: LInputDecoration(labelText: '分组（可选）'),
             ),
             const SizedBox(height: 12),
@@ -230,6 +245,7 @@ class _HostEditorState extends ConsumerState<HostEditor> {
             if (protocol != HostProtocol.telnet) ...[
               _section('身份认证'),
               DropdownButtonFormField<HostAuthMethod>(
+                isExpanded: true,
                 initialValue: authMethod,
                 decoration: LInputDecoration(labelText: '认证方式'),
                 items: const [
@@ -252,6 +268,10 @@ class _HostEditorState extends ConsumerState<HostEditor> {
               const SizedBox(height: 12),
               TextFormField(
                 controller: password,
+                autocorrect: false,
+                enableSuggestions: false,
+                smartDashesType: SmartDashesType.disabled,
+                smartQuotesType: SmartQuotesType.disabled,
                 obscureText: obscurePassword,
                 decoration: LInputDecoration(
                   labelText: '密码（可选）',
@@ -270,6 +290,7 @@ class _HostEditorState extends ConsumerState<HostEditor> {
                 children: [
                   Expanded(
                     child: DropdownButtonFormField<String>(
+                      isExpanded: true,
                       initialValue: identityFileId,
                       decoration: LInputDecoration(labelText: 'SSH 私钥'),
                       items: [
@@ -280,7 +301,8 @@ class _HostEditorState extends ConsumerState<HostEditor> {
                         for (final key in keys)
                           DropdownMenuItem(
                             value: key.id,
-                            child: LText(key.label),
+                            child: LText(key.label,
+                                maxLines: 1, overflow: TextOverflow.ellipsis),
                           ),
                       ],
                       onChanged: (value) => setState(
@@ -347,6 +369,7 @@ class _HostEditorState extends ConsumerState<HostEditor> {
                 ),
               if (availableHosts.isNotEmpty)
                 DropdownButtonFormField<String>(
+                  isExpanded: true,
                   decoration: LInputDecoration(
                     labelText: '添加跳板机',
                     prefixIcon: Icon(Icons.add_road),
@@ -355,7 +378,8 @@ class _HostEditorState extends ConsumerState<HostEditor> {
                     for (final value in availableHosts)
                       DropdownMenuItem(
                         value: value.id,
-                        child: LText(value.label),
+                        child: LText(value.label,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
                       ),
                   ],
                   onChanged: (value) {
@@ -364,6 +388,7 @@ class _HostEditorState extends ConsumerState<HostEditor> {
                 ),
               _section('代理'),
               DropdownButtonFormField<String>(
+                isExpanded: true,
                 initialValue: proxyMode,
                 decoration: LInputDecoration(labelText: '代理方式'),
                 items: [
@@ -378,7 +403,8 @@ class _HostEditorState extends ConsumerState<HostEditor> {
                   for (final profile in profiles)
                     DropdownMenuItem(
                       value: 'profile:${profile.id}',
-                      child: LText('已保存 · ${profile.label}'),
+                      child: LText('已保存 · ${profile.label}',
+                          maxLines: 1, overflow: TextOverflow.ellipsis),
                     ),
                 ],
                 onChanged: (value) =>
@@ -405,6 +431,10 @@ class _HostEditorState extends ConsumerState<HostEditor> {
                       flex: 2,
                       child: TextFormField(
                         controller: proxyHost,
+                        textInputAction: TextInputAction.next,
+                        keyboardType: TextInputType.url,
+                        autocorrect: false,
+                        enableSuggestions: false,
                         decoration: LInputDecoration(labelText: '代理主机'),
                         validator: proxyMode == 'custom' ? _required : null,
                       ),
@@ -413,6 +443,7 @@ class _HostEditorState extends ConsumerState<HostEditor> {
                     Expanded(
                       child: TextFormField(
                         controller: proxyPort,
+                        textInputAction: TextInputAction.next,
                         decoration: LInputDecoration(labelText: '端口'),
                         keyboardType: TextInputType.number,
                         validator: proxyMode == 'custom' ? _validPort : null,
@@ -423,11 +454,18 @@ class _HostEditorState extends ConsumerState<HostEditor> {
                 const SizedBox(height: 12),
                 TextFormField(
                   controller: proxyUsername,
+                  textInputAction: TextInputAction.next,
+                  autocorrect: false,
+                  enableSuggestions: false,
                   decoration: LInputDecoration(labelText: '代理用户名（可选）'),
                 ),
                 const SizedBox(height: 12),
                 TextFormField(
                   controller: proxyPassword,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  smartDashesType: SmartDashesType.disabled,
+                  smartQuotesType: SmartQuotesType.disabled,
                   obscureText: obscureProxyPassword,
                   decoration: LInputDecoration(
                     labelText: '代理密码（可选）',
@@ -447,6 +485,10 @@ class _HostEditorState extends ConsumerState<HostEditor> {
               _section('高级选项'),
               TextFormField(
                 controller: startupCommand,
+                autocorrect: false,
+                enableSuggestions: false,
+                smartDashesType: SmartDashesType.disabled,
+                smartQuotesType: SmartQuotesType.disabled,
                 minLines: 1,
                 maxLines: 4,
                 decoration: LInputDecoration(labelText: '连接后执行命令（可选）'),
@@ -524,11 +566,13 @@ class _HostEditorState extends ConsumerState<HostEditor> {
       );
 
   String? _required(String? value) =>
-      value == null || value.trim().isEmpty ? '必填' : null;
+      value == null || value.trim().isEmpty ? localized('必填') : null;
 
   String? _validPort(String? value) {
     final parsed = int.tryParse(value ?? '');
-    return parsed == null || parsed < 1 || parsed > 65535 ? '端口无效' : null;
+    return parsed == null || parsed < 1 || parsed > 65535
+        ? localized('端口无效')
+        : null;
   }
 
   Future<void> _openKeychain() => showModalBottomSheet<void>(
@@ -547,8 +591,21 @@ class _HostEditorState extends ConsumerState<HostEditor> {
   }
 
   void _save() {
-    if (!(_form.currentState?.validate() ?? false)) return;
-    if (authMethod == HostAuthMethod.key && identityFileId == null) {
+    final errors = _form.currentState!.validateGranularly();
+    if (errors.isNotEmpty) {
+      final field = errors.first;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!field.mounted) return;
+        Scrollable.ensureVisible(field.context,
+            alignment: .2,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut);
+      });
+      return;
+    }
+    if (protocol != HostProtocol.telnet &&
+        authMethod == HostAuthMethod.key &&
+        identityFileId == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: LText('请选择用于认证的 SSH 私钥')),
       );
@@ -580,7 +637,7 @@ class _HostEditorState extends ConsumerState<HostEditor> {
       ..['sshTcpConnectTimeoutSeconds'] =
           int.tryParse(connectTimeout.text) ?? 15
       ..['sshAuthReadyTimeoutSeconds'] = int.tryParse(authTimeout.text) ?? 30;
-    _setOrRemove(data, 'password', password.text.trim());
+    _setOrRemove(data, 'password', password.text);
     _setOrRemove(data, 'group', group.text.trim());
     _setOrRemove(data, 'identityFileId', identityFileId);
     _setOrRemove(data, 'startupCommand', startupCommand.text.trim());
@@ -617,6 +674,27 @@ class _HostEditorState extends ConsumerState<HostEditor> {
       data[key] = value;
     }
   }
+}
+
+/// Keep all the fields mounted so saving at the bottom also validates the
+/// off-screen hostname, username and port.
+class _HostFormBody extends StatelessWidget {
+  const _HostFormBody({required this.children});
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+        top: false,
+        child: ListView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+          children: [
+            Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: children),
+          ],
+        ),
+      );
 }
 
 class _AdvancedNumberField extends StatelessWidget {

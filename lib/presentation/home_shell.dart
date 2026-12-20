@@ -35,7 +35,6 @@ class HomeShell extends ConsumerWidget {
         ref.watch(terminalPictureInPictureProvider);
     final settings = ref.watch(settingsControllerProvider);
     final customBackground = customBackgroundAppliesToTab(settings, index);
-    final globalBackground = hasGlobalCustomBackground(settings);
     final hideNavigation = shouldHideHomeNavigation(
       index,
       terminalFullscreen || terminalPictureInPicture,
@@ -53,10 +52,9 @@ class HomeShell extends ConsumerWidget {
         }
       },
       child: Scaffold(
-        // Pages scroll under the floating glass tab bar. The terminal keeps
-        // its own layout (it stops above the bar) unless a background image
-        // spans every tab.
-        extendBody: globalBackground || index != 1,
+        // Keep the same viewport on every tab. Scaffold includes the bar
+        // in the safe padding, so the terminal still ends above the bar.
+        extendBody: true,
         body: Stack(
           fit: StackFit.expand,
           children: [
@@ -82,7 +80,11 @@ class HomeShell extends ConsumerWidget {
                 index: index,
                 children: [
                   for (var page = 0; page < _pages.length; page++)
-                    TickerMode(enabled: page == index, child: _pages[page]),
+                    ExcludeFocus(
+                      excluding: page != index,
+                      child: TickerMode(
+                          enabled: page == index, child: _pages[page]),
+                    ),
                 ],
               ),
             ),
@@ -96,7 +98,12 @@ class HomeShell extends ConsumerWidget {
   Widget _navigationBar(WidgetRef ref, int selectedIndex) => GlassTabBar(
         key: const ValueKey('home-navigation-bar'),
         selectedIndex: selectedIndex,
-        onSelected: (value) => ref.read(homeTabProvider.notifier).state = value,
+        onSelected: (value) {
+          FocusManager.instance.primaryFocus?.unfocus();
+          if (value != selectedIndex) {
+            ref.read(homeTabProvider.notifier).state = value;
+          }
+        },
         items: [
           GlassTabItem(
             icon: Icons.dns_outlined,

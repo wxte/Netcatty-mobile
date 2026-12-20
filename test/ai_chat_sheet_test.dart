@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -13,6 +14,41 @@ import 'package:netcatty_mobile/infrastructure/ai/ai_workspace.dart';
 import 'package:netcatty_mobile/presentation/widgets/ai_chat_sheet.dart';
 
 void main() {
+  testWidgets('reply does not pull the user away from older messages',
+      (tester) async {
+    final response = Completer<http.Response>();
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+      body: _testSheet(
+        initialMessages: List.generate(
+            14,
+            (i) => AiChatMessage(
+                  role: AiChatRole.assistant,
+                  content: 'Message $i\nline 2\nline 3\nline 4',
+                )),
+        service: AiService(client: MockClient((_) => response.future)),
+      ),
+    )));
+    await tester.enterText(
+        find.byKey(const ValueKey('ai-chat-input')), 'continue');
+    await tester.tap(find.byKey(const ValueKey('ai-chat-send')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final list = find.byKey(const ValueKey('ai-chat-message-list'));
+    final controller = tester.widget<ListView>(list).controller!;
+    controller.jumpTo(600);
+    await tester.pump();
+    final latest = find.byKey(const ValueKey('ai-jump-latest'));
+    expect(latest, findsOneWidget);
+    response.complete(_chatResponse('done'));
+    await tester.pumpAndSettle();
+    expect(controller.offset, greaterThan(500));
+    await tester.tap(latest);
+    await tester.pumpAndSettle();
+    expect(controller.offset, 0);
+    expect(latest, findsNothing);
+  });
+
   testWidgets('preview shows only filtered terminal content and saves edits',
       (tester) async {
     String? sent;

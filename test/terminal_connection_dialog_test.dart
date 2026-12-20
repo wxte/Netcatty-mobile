@@ -233,10 +233,15 @@ void main() {
 
   Future<void> pumpTerminals(
     WidgetTester tester,
-    List<ActiveTerminalSession> sessions,
-  ) async {
+    List<ActiveTerminalSession> sessions, {
+    bool tapToKeyboard = true,
+  }) async {
     SharedPreferences.setMockInitialValues({});
     final repository = await VaultRepository.open();
+    if (!tapToKeyboard) {
+      await repository
+          .saveSettings(const AppSettings(terminalTapToKeyboard: false));
+    }
     await tester.pumpWidget(ProviderScope(
       overrides: [
         vaultRepositoryProvider.overrideWithValue(repository),
@@ -259,6 +264,38 @@ void main() {
         verifyHostKey: _acceptHostKey,
         keyboardInteractive: null,
       );
+
+  testWidgets('landscape keyboard leaves usable terminal space and all tools',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(844, 390);
+    tester.view.padding = const FakeViewPadding(left: 47, right: 47);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 205);
+    addTearDown(tester.view.reset);
+    final first = session('long-host-name-' * 12);
+    await pumpTerminals(tester, [first, session('second')]);
+    await tester.pumpAndSettle();
+    final pane = tester.getRect(find.byType(TerminalView));
+    expect(pane.height, greaterThan(80));
+    expect(pane.left, greaterThanOrEqualTo(47));
+    expect(pane.right, lessThanOrEqualTo(797));
+    expect(find.text('second').hitTestable(), findsOneWidget);
+    expect(find.text('Ctrl+C').hitTestable(), findsOneWidget);
+    await tester
+        .tap(find.byKey(const ValueKey('terminal-action-toggle-tools')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('terminal-action-ai')).hitTestable(),
+        findsOneWidget);
+    expect(
+        find
+            .byKey(const ValueKey('terminal-action-hide-keyboard'))
+            .hitTestable(),
+        findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('terminal-action-edit')));
+    await tester.pumpAndSettle();
+    expect(find.text('保存快捷键').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('holding text keeps the keyboard hidden until a fresh tap',
       (tester) async {
@@ -361,6 +398,34 @@ void main() {
     expect(paste, findsNothing);
   });
 
+  testWidgets(
+      'split target follows taps with keyboard disabled and stays vertical in portrait',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(393, 852);
+    addTearDown(tester.view.reset);
+    final first = session('First');
+    final second = session('Second');
+    final sent = <String>[];
+    second.terminal.onOutput = sent.add;
+    await pumpTerminals(tester, [first, second], tapToKeyboard: false);
+    await tester.tap(find.byKey(const ValueKey('terminal-action-split')));
+    await tester.pumpAndSettle();
+    final panes = find.byType(TerminalView);
+    await tester.tap(panes.last);
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isFalse);
+    await tester.tap(find.text('Ctrl+C'));
+    await tester.pump();
+    expect(sent, ['\x03']);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 366);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(tester.getCenter(panes.first).dy,
+        lessThan(tester.getCenter(panes.last).dy));
+    expect(tester.getCenter(panes.first).dx, tester.getCenter(panes.last).dx);
+  });
+
   testWidgets('long press in a split pane preserves keyboard focus',
       (tester) async {
     final first = session('First');
@@ -386,6 +451,21 @@ void main() {
     await tester.tap(panes.last);
     await tester.pumpAndSettle();
     expect(tester.widget<TerminalView>(panes.last).focusNode!.hasFocus, isTrue);
+    expect(tester.widget<TerminalView>(panes.first).terminal,
+        same(first.terminal));
+    final primaryOutput = <String>[], secondaryOutput = <String>[];
+    first.terminal.onOutput = primaryOutput.add;
+    second.terminal.onOutput = secondaryOutput.add;
+    await tester.tap(find.text('Ctrl+C'));
+    await tester.pump();
+    expect(primaryOutput, isEmpty);
+    expect(secondaryOutput, ['\x03']);
+    await tester.tap(panes.first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Esc'));
+    await tester.pump();
+    expect(primaryOutput, ['\x1b']);
+    expect(secondaryOutput, ['\x03']);
   });
 
   testWidgets('long press pastes on blank cells and copies next to a selection',

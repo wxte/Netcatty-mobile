@@ -33,6 +33,19 @@ class _VaultScreenState extends ConsumerState<VaultScreen> {
   String? _group;
 
   @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  void _clearSearch({bool resetGroup = false}) {
+    setState(() {
+      _search.clear();
+      if (resetGroup) _group = null;
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
     final state = ref.watch(vaultControllerProvider);
     final settings = ref.watch(settingsControllerProvider);
@@ -58,11 +71,13 @@ class _VaultScreenState extends ConsumerState<VaultScreen> {
         }
       });
     }
+    final query = _search.text.trim().toLowerCase();
     final filtered = (vault?.hosts ?? const <HostProfile>[]).where((host) {
-      final query = _search.text.toLowerCase();
       final matchesQuery = query.isEmpty ||
           host.label.toLowerCase().contains(query) ||
-          host.hostname.toLowerCase().contains(query) ||
+          '${host.username}@${host.hostname}:${host.port}'
+              .toLowerCase()
+              .contains(query) ||
           host.tags.any((tag) => tag.toLowerCase().contains(query));
       return matchesQuery &&
           (selectedGroup == null || host.group == selectedGroup);
@@ -75,236 +90,283 @@ class _VaultScreenState extends ConsumerState<VaultScreen> {
 
     // Lists scroll under the floating tab bar and stop just above it.
     final listBottom = MediaQuery.paddingOf(context).bottom + 12;
+    final filtering = query.isNotEmpty || selectedGroup != null;
     return SafeArea(
       bottom: false,
-      child: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 14, 10),
-            child: Row(
-              children: [
-                Icon(Icons.pets, color: Theme.of(context).colorScheme.primary),
-                const SizedBox(width: 10),
-                LText(
-                  'Netcatty',
-                  // Serif wordmark, like the "Claude" title in Claude's app.
-                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontFamily: NetcattyTheme.displayFont,
-                        fontSize: 26,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: -0.3,
-                      ),
-                ),
-                const Spacer(),
-                PopupMenuButton<String>(
-                  key: const ValueKey('vault-view-menu'),
-                  tooltip: localized('服务器视图'),
-                  onSelected: (value) {
-                    final notifier =
-                        ref.read(settingsControllerProvider.notifier);
-                    if (value == 'reorder') {
-                      _reorderHosts();
-                    } else if (value.startsWith('sort:')) {
-                      notifier.update(
-                        settings.copyWith(hostSortMode: value.substring(5)),
-                      );
-                    } else {
-                      notifier.update(settings.copyWith(serverViewMode: value));
-                    }
-                  },
-                  itemBuilder: (_) {
-                    final check = Icon(
-                      Icons.check,
-                      color: Theme.of(context).colorScheme.primary,
-                    );
-                    return [
-                      for (final (label, mode, icon) in const [
-                        ('网格视图', 'grid', Icons.grid_view_outlined),
-                        ('列表视图', 'list', Icons.view_list_outlined),
-                        ('树形视图', 'tree', Icons.account_tree_outlined),
-                      ])
-                        PopupMenuItem(
-                          value: mode,
-                          child: ListTile(
-                            leading: Icon(icon),
-                            title: LText(label),
-                            trailing: viewMode == mode ? check : null,
+      child: LayoutBuilder(builder: (context, constraints) {
+        // Scaffold consumes the keyboard inset when resizing its body.
+        final compact = constraints.maxHeight < 300;
+        return Column(
+          children: [
+            // Preserve the search field's element and focus when the keyboard
+            // appears in landscape. Leave the results room to scroll.
+            if (compact)
+              const SizedBox.shrink()
+            else
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 14, 10),
+                child: Row(
+                  children: [
+                    Icon(Icons.pets,
+                        color: Theme.of(context).colorScheme.primary),
+                    const SizedBox(width: 10),
+                    Expanded(
+                        child: LText(
+                      'Netcatty',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      // Serif wordmark, like the "Claude" title in Claude's app.
+                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                            fontFamily: NetcattyTheme.displayFont,
+                            fontSize: 26,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: -0.3,
                           ),
-                        ),
-                      const PopupMenuDivider(),
-                      for (final (label, mode, icon) in const [
-                        ('按名称排序', 'name', Icons.sort_by_alpha),
-                        ('按最近连接排序', 'recent', Icons.history),
-                        ('自定义顺序', 'manual', Icons.low_priority),
-                      ])
-                        PopupMenuItem(
-                          value: 'sort:$mode',
-                          child: ListTile(
-                            leading: Icon(icon),
-                            title: LText(label),
-                            trailing:
-                                settings.hostSortMode == mode ? check : null,
+                    )),
+                    PopupMenuButton<String>(
+                      key: const ValueKey('vault-view-menu'),
+                      tooltip: localized('服务器视图'),
+                      onSelected: (value) {
+                        final notifier =
+                            ref.read(settingsControllerProvider.notifier);
+                        if (value == 'reorder') {
+                          _reorderHosts();
+                        } else if (value.startsWith('sort:')) {
+                          notifier.update(
+                            settings.copyWith(hostSortMode: value.substring(5)),
+                          );
+                        } else {
+                          notifier
+                              .update(settings.copyWith(serverViewMode: value));
+                        }
+                      },
+                      itemBuilder: (_) {
+                        final check = Icon(
+                          Icons.check,
+                          color: Theme.of(context).colorScheme.primary,
+                        );
+                        return [
+                          for (final (label, mode, icon) in const [
+                            ('网格视图', 'grid', Icons.grid_view_outlined),
+                            ('列表视图', 'list', Icons.view_list_outlined),
+                            ('树形视图', 'tree', Icons.account_tree_outlined),
+                          ])
+                            PopupMenuItem(
+                              value: mode,
+                              child: ListTile(
+                                leading: Icon(icon),
+                                title: LText(label),
+                                trailing: viewMode == mode ? check : null,
+                              ),
+                            ),
+                          const PopupMenuDivider(),
+                          for (final (label, mode, icon) in const [
+                            ('按名称排序', 'name', Icons.sort_by_alpha),
+                            ('按最近连接排序', 'recent', Icons.history),
+                            ('自定义顺序', 'manual', Icons.low_priority),
+                          ])
+                            PopupMenuItem(
+                              value: 'sort:$mode',
+                              child: ListTile(
+                                leading: Icon(icon),
+                                title: LText(label),
+                                trailing: settings.hostSortMode == mode
+                                    ? check
+                                    : null,
+                              ),
+                            ),
+                          const PopupMenuItem(
+                            key: ValueKey('vault-reorder'),
+                            value: 'reorder',
+                            child: ListTile(
+                              leading: Icon(Icons.swap_vert),
+                              title: LText('调整顺序…'),
+                            ),
                           ),
-                        ),
-                      const PopupMenuItem(
-                        key: ValueKey('vault-reorder'),
-                        value: 'reorder',
-                        child: ListTile(
-                          leading: Icon(Icons.swap_vert),
-                          title: LText('调整顺序…'),
-                        ),
+                        ];
+                      },
+                      // The menu button handles the tap; the glass button is
+                      // only the visual (its own onPressed stays null).
+                      child: GlassIconButton(
+                        icon: Icon(switch (viewMode) {
+                          'list' => Icons.view_list_outlined,
+                          'tree' => Icons.account_tree_outlined,
+                          _ => Icons.grid_view_outlined,
+                        }),
                       ),
-                    ];
-                  },
-                  // The menu button handles the tap; the glass button is
-                  // only the visual (its own onPressed stays null).
-                  child: GlassIconButton(
-                    icon: Icon(switch (viewMode) {
-                      'list' => Icons.view_list_outlined,
-                      'tree' => Icons.account_tree_outlined,
-                      _ => Icons.grid_view_outlined,
-                    }),
-                  ),
+                    ),
+                    const SizedBox(width: 10),
+                    GlassIconButton(
+                      key: const ValueKey('vault-add-host'),
+                      tooltip: localized('添加主机'),
+                      onPressed: () => _editHost(),
+                      icon: const Icon(Icons.add),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 10),
-                GlassIconButton(
-                  key: const ValueKey('vault-add-host'),
-                  tooltip: localized('添加主机'),
-                  onPressed: () => _editHost(),
-                  icon: const Icon(Icons.add),
-                ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: TextField(
-              controller: _search,
-              onChanged: (_) => setState(() {}),
-              decoration: LInputDecoration(
-                prefixIcon: Icon(Icons.search),
-                hintText: '搜索主机、地址或标签',
-                isDense: true,
-                filled: true,
-                fillColor: Theme.of(context)
-                    .colorScheme
-                    .onSurface
-                    .withValues(alpha: 0.055),
-                border: _capsule,
-                enabledBorder: _capsule,
-                focusedBorder: _capsule.copyWith(
-                  borderSide: BorderSide(
-                    color: Theme.of(context)
-                        .colorScheme
-                        .primary
-                        .withValues(alpha: 0.6),
+              ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: TextField(
+                key: const ValueKey('vault-search'),
+                controller: _search,
+                textInputAction: TextInputAction.search,
+                autocorrect: false,
+                enableSuggestions: false,
+                onTapOutside: (_) => FocusScope.of(context).unfocus(),
+                onChanged: (_) => setState(() {}),
+                decoration: LInputDecoration(
+                  prefixIcon: Icon(Icons.search),
+                  suffixIcon: _search.text.isEmpty
+                      ? null
+                      : IconButton(
+                          key: const ValueKey('vault-clear-search'),
+                          tooltip: localized('清除搜索'),
+                          onPressed: _clearSearch,
+                          icon: const Icon(Icons.cancel, size: 18),
+                        ),
+                  hintText: '搜索主机、地址或标签',
+                  isDense: true,
+                  filled: true,
+                  fillColor: Theme.of(context)
+                      .colorScheme
+                      .onSurface
+                      .withValues(alpha: 0.055),
+                  border: _capsule,
+                  enabledBorder: _capsule,
+                  focusedBorder: _capsule.copyWith(
+                    borderSide: BorderSide(
+                      color: Theme.of(context)
+                          .colorScheme
+                          .primary
+                          .withValues(alpha: 0.6),
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-          if (groups.isNotEmpty)
-            SizedBox(
-              height: 48,
-              child: ListView(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 6,
-                ),
-                scrollDirection: Axis.horizontal,
-                children: [
-                  _VaultGroupChip(
-                    key: const ValueKey('vault-group-chip-all'),
-                    label: '全部',
-                    selected: selectedGroup == null,
-                    onSelected: () => setState(() => _group = null),
+            if (groups.isNotEmpty && !compact)
+              SizedBox(
+                height: 48,
+                child: ListView(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
                   ),
-                  const SizedBox(width: 8),
-                  for (final group in groups) ...[
+                  scrollDirection: Axis.horizontal,
+                  children: [
                     _VaultGroupChip(
-                      key: ValueKey('vault-group-chip-$group'),
-                      label: group,
-                      selected: selectedGroup == group,
-                      onSelected: () => setState(() => _group = group),
+                      key: const ValueKey('vault-group-chip-all'),
+                      label: '全部',
+                      selected: selectedGroup == null,
+                      onSelected: () => setState(() => _group = null),
                     ),
                     const SizedBox(width: 8),
-                  ],
-                ],
-              ),
-            ),
-          Expanded(
-            child: state.loading && vault == null
-                ? const Center(child: CircularProgressIndicator())
-                : hosts.isEmpty
-                    ? EmptyState(
-                        icon: Icons.dns_outlined,
-                        title: '还没有服务器',
-                        subtitle: '添加 SSH 或 Telnet 连接，云同步后也会出现在这里。',
-                        action: FilledButton.icon(
-                          onPressed: () => _editHost(),
-                          icon: const Icon(Icons.add),
-                          label: const LText('添加主机'),
-                        ),
-                      )
-                    : RefreshIndicator(
-                        onRefresh: () =>
-                            ref.read(vaultControllerProvider.notifier).load(),
-                        child: switch (viewMode) {
-                          'grid' => GridView.builder(
-                              padding:
-                                  EdgeInsets.fromLTRB(12, 8, 12, listBottom),
-                              gridDelegate:
-                                  SliverGridDelegateWithMaxCrossAxisExtent(
-                                maxCrossAxisExtent: 230,
-                                mainAxisExtent: _HostCard.extent(
-                                  context,
-                                  withGroup: hosts.any(
-                                    (host) => host.group?.isNotEmpty == true,
-                                  ),
-                                ),
-                                crossAxisSpacing: 8,
-                                mainAxisSpacing: 8,
-                              ),
-                              itemCount: hosts.length,
-                              itemBuilder: (_, index) => _HostCard(
-                                host: hosts[index],
-                                connected:
-                                    connectedHostIds.contains(hosts[index].id),
-                                onTap: () => _onHostTap(hosts[index]),
-                                onLongPress: (item) =>
-                                    _onHostLongPress(hosts[index], item),
-                                onEdit: () => _editHost(hosts[index]),
-                              ),
-                            ),
-                          'tree' => _HostTree(
-                              hosts: hosts,
-                              bottomPadding: listBottom,
-                              connectedHostIds: connectedHostIds,
-                              onTap: _onHostTap,
-                              onLongPress: _onHostLongPress,
-                              onEdit: _editHost,
-                            ),
-                          _ => ListView.separated(
-                              padding:
-                                  EdgeInsets.fromLTRB(12, 8, 12, listBottom),
-                              itemCount: hosts.length,
-                              separatorBuilder: (_, __) =>
-                                  const SizedBox(height: 6),
-                              itemBuilder: (_, index) => _HostTile(
-                                host: hosts[index],
-                                connected:
-                                    connectedHostIds.contains(hosts[index].id),
-                                onTap: () => _onHostTap(hosts[index]),
-                                onLongPress: (item) =>
-                                    _onHostLongPress(hosts[index], item),
-                                onEdit: () => _editHost(hosts[index]),
-                              ),
-                            ),
-                        },
+                    for (final group in groups) ...[
+                      _VaultGroupChip(
+                        key: ValueKey('vault-group-chip-$group'),
+                        label: group,
+                        selected: selectedGroup == group,
+                        onSelected: () => setState(() => _group = group),
                       ),
-          ),
-        ],
-      ),
+                      const SizedBox(width: 8),
+                    ],
+                  ],
+                ),
+              )
+            else
+              const SizedBox.shrink(),
+            Expanded(
+              child: state.loading && vault == null
+                  ? const Center(child: CircularProgressIndicator())
+                  : hosts.isEmpty
+                      ? Padding(
+                          padding:
+                              EdgeInsets.only(bottom: compact ? 0 : listBottom),
+                          child: EmptyState(
+                            icon: filtering
+                                ? Icons.search_off
+                                : Icons.dns_outlined,
+                            title: filtering ? '没有匹配的主机' : '还没有服务器',
+                            subtitle: filtering
+                                ? '请更换关键词或分组。'
+                                : '添加 SSH 或 Telnet 连接，云同步后也会出现在这里。',
+                            action: filtering
+                                ? TextButton(
+                                    onPressed: () =>
+                                        _clearSearch(resetGroup: true),
+                                    child: const LText('清除筛选'),
+                                  )
+                                : FilledButton.icon(
+                                    onPressed: () => _editHost(),
+                                    icon: const Icon(Icons.add),
+                                    label: const LText('添加主机'),
+                                  ),
+                          ))
+                      : RefreshIndicator(
+                          onRefresh: () =>
+                              ref.read(vaultControllerProvider.notifier).load(),
+                          child: switch (viewMode) {
+                            'grid' => GridView.builder(
+                                keyboardDismissBehavior:
+                                    ScrollViewKeyboardDismissBehavior.onDrag,
+                                padding:
+                                    EdgeInsets.fromLTRB(12, 8, 12, listBottom),
+                                gridDelegate:
+                                    SliverGridDelegateWithMaxCrossAxisExtent(
+                                  maxCrossAxisExtent: 230,
+                                  mainAxisExtent: _HostCard.extent(
+                                    context,
+                                    withGroup: hosts.any(
+                                      (host) => host.group?.isNotEmpty == true,
+                                    ),
+                                  ),
+                                  crossAxisSpacing: 8,
+                                  mainAxisSpacing: 8,
+                                ),
+                                itemCount: hosts.length,
+                                itemBuilder: (_, index) => _HostCard(
+                                  host: hosts[index],
+                                  connected: connectedHostIds
+                                      .contains(hosts[index].id),
+                                  onTap: () => _onHostTap(hosts[index]),
+                                  onLongPress: (item) =>
+                                      _onHostLongPress(hosts[index], item),
+                                  onEdit: () => _editHost(hosts[index]),
+                                ),
+                              ),
+                            'tree' => _HostTree(
+                                hosts: hosts,
+                                bottomPadding: listBottom,
+                                connectedHostIds: connectedHostIds,
+                                onTap: _onHostTap,
+                                onLongPress: _onHostLongPress,
+                                onEdit: _editHost,
+                              ),
+                            _ => ListView.separated(
+                                keyboardDismissBehavior:
+                                    ScrollViewKeyboardDismissBehavior.onDrag,
+                                padding:
+                                    EdgeInsets.fromLTRB(12, 8, 12, listBottom),
+                                itemCount: hosts.length,
+                                separatorBuilder: (_, __) =>
+                                    const SizedBox(height: 6),
+                                itemBuilder: (_, index) => _HostTile(
+                                  host: hosts[index],
+                                  connected: connectedHostIds
+                                      .contains(hosts[index].id),
+                                  onTap: () => _onHostTap(hosts[index]),
+                                  onLongPress: (item) =>
+                                      _onHostLongPress(hosts[index], item),
+                                  onEdit: () => _editHost(hosts[index]),
+                                ),
+                              ),
+                          },
+                        ),
+            ),
+          ],
+        );
+      }),
     );
   }
 
@@ -466,12 +528,19 @@ class _VaultScreenState extends ConsumerState<VaultScreen> {
     }
   }
 
-  void _copyHostIp(HostProfile host) {
-    Clipboard.setData(ClipboardData(text: host.hostname));
+  Future<void> _copyHostIp(HostProfile host) async {
+    var copied = false;
+    try {
+      await Clipboard.setData(ClipboardData(text: host.hostname));
+      copied = true;
+    } on PlatformException {
+      // Never confirm an unsuccessful clipboard write.
+    }
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: LText('已复制 IP'),
-        duration: Duration(seconds: 2),
+      SnackBar(
+        content: LText(copied ? '已复制 IP' : '复制 IP 失败，请重试'),
+        duration: const Duration(seconds: 2),
       ),
     );
   }
@@ -549,6 +618,7 @@ class _VaultScreenState extends ConsumerState<VaultScreen> {
     final action = await showDialog<_HostAction>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         // AlertDialog stretches its icon to the full width; keep the logo
         // at its own size instead of a long coloured bar.
         icon: Center(child: HostSystemIcon(host: host, size: 52)),
@@ -999,6 +1069,7 @@ class _HostTree extends StatelessWidget {
         return a.toLowerCase().compareTo(b.toLowerCase());
       });
     return ListView.builder(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: EdgeInsets.fromLTRB(12, 8, 12, bottomPadding),
       itemCount: groups.length,
       itemBuilder: (context, index) {
@@ -1127,7 +1198,7 @@ class _HostCard extends StatelessWidget {
           onTap: onTap,
           onLongPress: () => onLongPress(context),
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
+            padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -1138,9 +1209,10 @@ class _HostCard extends StatelessWidget {
                     if (host.pinned) const Icon(Icons.push_pin, size: 14),
                     IconButton(
                       onPressed: onEdit,
+                      tooltip: localized('编辑'),
                       padding: EdgeInsets.zero,
                       constraints:
-                          const BoxConstraints.tightFor(width: 32, height: 32),
+                          const BoxConstraints.tightFor(width: 44, height: 44),
                       style: IconButton.styleFrom(
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),

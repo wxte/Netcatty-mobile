@@ -5,6 +5,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../application/settings_controller.dart';
 import '../localization/localized_widgets.dart';
 
+enum _CloseChoice { discard, save }
+
 enum EditorSearchMode { text, wholeWord, regularExpression }
 
 /// Paint numbers from the input's actual layout, not a second approximation of
@@ -381,6 +383,25 @@ class _SftpEditorState extends ConsumerState<SftpEditor> {
   var pinching = false;
   double? lastWrapWidth;
   String? error;
+  String? _measuredText;
+  double? _measuredSize;
+  TextScaler? _measuredScaler;
+  double _lineWidth = 0;
+
+  // Caret changes, search navigation and the keyboard animation all rebuild
+  // the editor. Only measure the document when its layout inputs change.
+  double _longestLineWidth(TextStyle style, TextScaler scaler) {
+    if (softWrap) return 0;
+    if (_measuredText != code.text ||
+        _measuredSize != editorFontSize ||
+        _measuredScaler != scaler) {
+      _lineWidth = editorLongestLineWidth(code.text, style, scaler);
+      _measuredText = code.text;
+      _measuredSize = editorFontSize;
+      _measuredScaler = scaler;
+    }
+    return _lineWidth;
+  }
 
   TextStyle get editorStyle =>
       TextStyle(fontFamily: 'monospace', fontSize: editorFontSize, height: 1.5);
@@ -491,8 +512,9 @@ class _SftpEditorState extends ConsumerState<SftpEditor> {
       }
     });
     if (searchVisible) {
-      WidgetsBinding.instance
-          .addPostFrameCallback((_) => searchFocus.requestFocus());
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && searchVisible) searchFocus.requestFocus();
+      });
     } else {
       searchFocus.unfocus();
     }
@@ -516,7 +538,13 @@ class _SftpEditorState extends ConsumerState<SftpEditor> {
     code.selection =
         TextSelection(baseOffset: match.start, extentOffset: match.end);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted ||
+          !searchVisible ||
+          currentSearchIndex < 0 ||
+          searchMatches[currentSearchIndex] != match ||
+          match.end > code.text.length) {
+        return;
+      }
       final prefix = code.text.substring(0, match.start);
       final lineStart = prefix.lastIndexOf('\n') + 1;
       final scaler = MediaQuery.textScalerOf(context);
@@ -527,7 +555,7 @@ class _SftpEditorState extends ConsumerState<SftpEditor> {
         scaler,
         wrapWidth: lastWrapWidth,
       );
-      final lineHeight = editorFontSize * 1.5;
+      final lineHeight = scaler.scale(editorFontSize) * 1.5;
       if (editorScroll.hasClients) {
         final target =
             line * lineHeight - editorScroll.position.viewportDimension / 2;
@@ -570,23 +598,42 @@ class _SftpEditorState extends ConsumerState<SftpEditor> {
   Future<void> _close() async {
     if (saving) return;
     if (saved != code.text) {
-      final discard = await showDialog<bool>(
-          context: context,
-          builder: (context) =>
-              AlertDialog(title: const LText('放弃未保存的修改？'), actions: [
-                TextButton(
-                    onPressed: () => Navigator.pop(context, false),
-                    child: const LText('取消')),
-                FilledButton(
-                    onPressed: () => Navigator.pop(context, true),
-                    child: const LText('放弃'))
-              ]));
-      if (discard != true || !mounted) return;
+      final choice = await showDialog<_CloseChoice>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          scrollable: true,
+          title: const LText('保存未完成的修改？'),
+          content: Text(widget.name),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const LText('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialog, _CloseChoice.discard),
+              style: TextButton.styleFrom(
+                  foregroundColor: Theme.of(dialog).colorScheme.error),
+              child: const LText('放弃'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, _CloseChoice.save),
+              child: const LText('保存并关闭'),
+            ),
+          ],
+        ),
+      );
+      if (choice == null || !mounted) return;
+      if (choice == _CloseChoice.save) {
+        await _save();
+        // Keep the editor open after errors or edits made during the write.
+        if (!mounted || error != null || saved != code.text) return;
+      }
     }
     if (mounted) Navigator.pop(context);
   }
 
   Future<void> _save() async {
+    if (saving || saved == code.text) return;
     final text = code.text;
     setState(() {
       saving = true;
@@ -610,16 +657,41 @@ class _SftpEditorState extends ConsumerState<SftpEditor> {
     code.currentSearchIndex = searchVisible ? currentSearchIndex : -1;
     final style = editorStyle;
     final scaler = MediaQuery.textScalerOf(context);
+    final media = MediaQuery.of(context);
+    final width = media.size.width - media.padding.horizontal;
+    final narrow = width < 480 || scaler.scale(14) > 20;
+    final keyboard = media.viewInsets.bottom > 0;
     return PopScope(
-        canPop: saved == code.text && !saving,
+        canPop: !searchVisible && saved == code.text && !saving,
         onPopInvokedWithResult: (didPop, _) {
-          if (!didPop) _close();
+          if (didPop) return;
+          if (searchVisible) {
+            _toggleSearch();
+          } else {
+            _close();
+          }
         },
         child: Scaffold(
           appBar: AppBar(
-              leading:
-                  IconButton(onPressed: _close, icon: const Icon(Icons.close)),
-              title: Text('${saved == code.text ? '' : '* '}${widget.name}'),
+              leadingWidth: 48,
+              titleSpacing: 0,
+              leading: keyboard
+                  ? IconButton(
+                      tooltip: localized('收起键盘'),
+                      onPressed: () => FocusScope.of(context).unfocus(),
+                      icon: const Icon(Icons.keyboard_hide_outlined))
+                  : IconButton(
+                      tooltip: localized('关闭'),
+                      onPressed: saving ? null : _close,
+                      icon: const Icon(Icons.close)),
+              title: Tooltip(
+                  message: widget.name,
+                  child: Text('${saved == code.text ? '' : '* '}${widget.name}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: narrow
+                          ? Theme.of(context).textTheme.titleSmall
+                          : null)),
               actions: [
                 IconButton(
                     key: const ValueKey('editor-wrap-toggle'),
@@ -635,32 +707,68 @@ class _SftpEditorState extends ConsumerState<SftpEditor> {
                         Icon(searchVisible ? Icons.search_off : Icons.search)),
                 ValueListenableBuilder<UndoHistoryValue>(
                     valueListenable: undo,
-                    builder: (context, value, _) => Row(children: [
-                          IconButton(
-                              tooltip: localized('撤销'),
-                              onPressed: value.canUndo ? undo.undo : null,
-                              icon: const Icon(Icons.undo)),
-                          IconButton(
-                              tooltip: localized('重做'),
-                              onPressed: value.canRedo ? undo.redo : null,
-                              icon: const Icon(Icons.redo)),
-                        ])),
+                    builder: (context, value, _) => narrow
+                        ? PopupMenuButton<bool>(
+                            tooltip: localized('更多编辑操作'),
+                            onSelected: (redo) =>
+                                redo ? undo.redo() : undo.undo(),
+                            itemBuilder: (_) => [
+                              PopupMenuItem(
+                                  value: false,
+                                  enabled: value.canUndo,
+                                  child: const LText('撤销')),
+                              PopupMenuItem(
+                                  value: true,
+                                  enabled: value.canRedo,
+                                  child: const LText('重做')),
+                            ],
+                          )
+                        : Row(children: [
+                            IconButton(
+                                tooltip: localized('撤销'),
+                                onPressed: value.canUndo ? undo.undo : null,
+                                icon: const Icon(Icons.undo)),
+                            IconButton(
+                                tooltip: localized('重做'),
+                                onPressed: value.canRedo ? undo.redo : null,
+                                icon: const Icon(Icons.redo)),
+                          ])),
                 TextButton(
                     onPressed: saving ? null : _save,
-                    child: LText(saving ? '保存中…' : '保存'))
+                    child: saving
+                        ? const SizedBox.square(
+                            dimension: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2))
+                        : const FittedBox(child: LText('保存')))
               ]),
-          body: Column(children: [
-            if (searchVisible) _searchPanel(),
-            if (error != null)
-              Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: Text(error!,
-                      style: TextStyle(
-                          color: Theme.of(context).colorScheme.error))),
-            if (code.highlight && code.text.length > 200000)
-              const LText('大文件已暂停代码高亮'),
-            Expanded(child: _editorArea(style, scaler)),
-          ]),
+          body: SafeArea(
+              top: false,
+              child: LayoutBuilder(builder: (context, constraints) {
+                final inline = constraints.maxWidth > 490;
+                return Column(children: [
+                  if (searchVisible ||
+                      error != null ||
+                      (code.highlight && code.text.length > 200000))
+                    ConstrainedBox(
+                        constraints: BoxConstraints(
+                            maxHeight: constraints.maxHeight * .72),
+                        child: SingleChildScrollView(
+                            child: Column(children: [
+                          if (searchVisible) _searchPanel(inline),
+                          if (error != null)
+                            Padding(
+                                padding: const EdgeInsets.all(8),
+                                child: Text(error!,
+                                    style: TextStyle(
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .error))),
+                          if (code.highlight && code.text.length > 200000)
+                            const LText('大文件已暂停代码高亮'),
+                        ]))),
+                  Expanded(child: _editorArea(style, scaler)),
+                ]);
+              })),
         ));
   }
 
@@ -680,7 +788,7 @@ class _SftpEditorState extends ConsumerState<SftpEditor> {
       // visual continuation row, especially with font fallback or text scale.
       const caretLayoutReserve = 4.0;
       const noWrapSafetyMargin = 2.0;
-      final longestLineWidth = editorLongestLineWidth(code.text, style, scaler);
+      final longestLineWidth = _longestLineWidth(style, scaler);
       final editorWidth = softWrap
           ? textViewport
           : math.max(
@@ -746,6 +854,8 @@ class _SftpEditorState extends ConsumerState<SftpEditor> {
                               style: style,
                               strutStyle: strut,
                               keyboardType: TextInputType.multiline,
+                              smartDashesType: SmartDashesType.disabled,
+                              smartQuotesType: SmartQuotesType.disabled,
                               decoration: const InputDecoration(
                                 border: InputBorder.none,
                                 enabledBorder: InputBorder.none,
@@ -792,7 +902,8 @@ class _SftpEditorState extends ConsumerState<SftpEditor> {
     });
   }
 
-  Widget _searchPanel() {
+  Widget _searchPanel(bool inline) {
+    final iconOnly = inline || MediaQuery.sizeOf(context).width < 450;
     final label = switch (searchMode) {
       EditorSearchMode.text => '普通文本',
       EditorSearchMode.wholeWord => '全词匹配',
@@ -803,60 +914,60 @@ class _SftpEditorState extends ConsumerState<SftpEditor> {
         : searchMatches.isEmpty
             ? '0 / 0'
             : '${currentSearchIndex + 1} / ${searchMatches.length}${searchTruncated ? '+' : ''}';
-    return Material(
-      color: Theme.of(context).colorScheme.surfaceContainerLow,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
-        child: Column(children: [
-          Row(children: [
-            Expanded(
-              child: TextField(
-                key: const ValueKey('editor-search-field'),
-                controller: search,
-                focusNode: searchFocus,
-                maxLines: 1,
-                textInputAction: TextInputAction.search,
-                decoration: InputDecoration(
-                  hintText: localized('搜索打开的文件'),
-                  prefixIcon: const Icon(Icons.search),
-                  suffixIcon: search.text.isEmpty
-                      ? null
-                      : IconButton(
-                          tooltip: localized('清除'),
-                          onPressed: search.clear,
-                          icon: const Icon(Icons.clear)),
-                  isDense: true,
-                ),
-              ),
-            ),
-            IconButton(
-                tooltip: localized('关闭搜索'),
-                onPressed: _toggleSearch,
-                icon: const Icon(Icons.close)),
-          ]),
-          const SizedBox(height: 4),
-          Row(children: [
-            PopupMenuButton<EditorSearchMode>(
-              key: const ValueKey('editor-search-mode'),
-              tooltip: localized('匹配方式'),
-              initialValue: searchMode,
-              onSelected: (value) {
-                setState(() {
-                  searchMode = value;
-                  _calculateSearch(reset: true);
-                });
-                _showCurrentMatch();
-              },
-              itemBuilder: (_) => const [
-                PopupMenuItem(
-                    value: EditorSearchMode.text, child: LText('普通文本')),
-                PopupMenuItem(
-                    value: EditorSearchMode.wholeWord, child: LText('全词匹配')),
-                PopupMenuItem(
-                    value: EditorSearchMode.regularExpression,
-                    child: LText('正则表达式')),
-              ],
-              child: Padding(
+    final input = Row(children: [
+      Expanded(
+        child: TextField(
+          key: const ValueKey('editor-search-field'),
+          controller: search,
+          focusNode: searchFocus,
+          maxLines: 1,
+          autocorrect: false,
+          enableSuggestions: false,
+          smartDashesType: SmartDashesType.disabled,
+          smartQuotesType: SmartQuotesType.disabled,
+          textInputAction: TextInputAction.search,
+          decoration: InputDecoration(
+            hintText: localized('搜索打开的文件'),
+            prefixIcon: const Icon(Icons.search),
+            suffixIcon: search.text.isEmpty
+                ? null
+                : IconButton(
+                    tooltip: localized('清除'),
+                    onPressed: search.clear,
+                    icon: const Icon(Icons.clear)),
+            isDense: true,
+          ),
+        ),
+      ),
+      IconButton(
+          tooltip: localized('关闭搜索'),
+          onPressed: _toggleSearch,
+          icon: const Icon(Icons.close)),
+    ]);
+    final controls = Row(children: [
+      PopupMenuButton<EditorSearchMode>(
+        key: const ValueKey('editor-search-mode'),
+        tooltip: localized('匹配方式'),
+        initialValue: searchMode,
+        onSelected: (value) {
+          setState(() {
+            searchMode = value;
+            _calculateSearch(reset: true);
+          });
+          _showCurrentMatch();
+        },
+        itemBuilder: (_) => const [
+          PopupMenuItem(value: EditorSearchMode.text, child: LText('普通文本')),
+          PopupMenuItem(
+              value: EditorSearchMode.wholeWord, child: LText('全词匹配')),
+          PopupMenuItem(
+              value: EditorSearchMode.regularExpression, child: LText('正则表达式')),
+        ],
+        child: iconOnly
+            ? SizedBox.square(
+                dimension: 44,
+                child: Icon(Icons.tune, semanticLabel: localized(label)))
+            : Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                 child: Row(mainAxisSize: MainAxisSize.min, children: [
                   const Icon(Icons.tune, size: 18),
@@ -864,43 +975,50 @@ class _SftpEditorState extends ConsumerState<SftpEditor> {
                   LText(label),
                 ]),
               ),
-            ),
-            IconButton(
-              key: const ValueKey('editor-search-case'),
-              tooltip: localized('区分大小写'),
-              isSelected: searchCaseSensitive,
-              onPressed: () {
-                setState(() {
-                  searchCaseSensitive = !searchCaseSensitive;
-                  _calculateSearch(reset: true);
-                });
-                _showCurrentMatch();
-              },
-              icon: const Icon(Icons.text_fields),
-            ),
-            Expanded(
-              child: Text(count,
-                  key: const ValueKey('editor-search-count'),
-                  maxLines: 1,
-                  textAlign: TextAlign.end,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                      color: searchError == null
-                          ? null
-                          : Theme.of(context).colorScheme.error)),
-            ),
-            IconButton(
-                tooltip: localized('上一个匹配'),
-                onPressed:
-                    searchMatches.isEmpty ? null : () => _navigateSearch(-1),
-                icon: const Icon(Icons.keyboard_arrow_up)),
-            IconButton(
-                tooltip: localized('下一个匹配'),
-                onPressed:
-                    searchMatches.isEmpty ? null : () => _navigateSearch(1),
-                icon: const Icon(Icons.keyboard_arrow_down)),
-          ]),
-        ]),
+      ),
+      IconButton(
+        key: const ValueKey('editor-search-case'),
+        tooltip: localized('区分大小写'),
+        isSelected: searchCaseSensitive,
+        onPressed: () {
+          setState(() {
+            searchCaseSensitive = !searchCaseSensitive;
+            _calculateSearch(reset: true);
+          });
+          _showCurrentMatch();
+        },
+        icon: const Icon(Icons.text_fields),
+      ),
+      Expanded(
+        child: Text(count,
+            key: const ValueKey('editor-search-count'),
+            maxLines: 1,
+            textAlign: TextAlign.end,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+                color: searchError == null
+                    ? null
+                    : Theme.of(context).colorScheme.error)),
+      ),
+      IconButton(
+          tooltip: localized('上一个匹配'),
+          onPressed: searchMatches.isEmpty ? null : () => _navigateSearch(-1),
+          icon: const Icon(Icons.keyboard_arrow_up)),
+      IconButton(
+          tooltip: localized('下一个匹配'),
+          onPressed: searchMatches.isEmpty ? null : () => _navigateSearch(1),
+          icon: const Icon(Icons.keyboard_arrow_down)),
+    ]);
+    return Material(
+      color: Theme.of(context).colorScheme.surfaceContainerLow,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+        child: inline
+            ? Row(children: [
+                Expanded(child: input),
+                SizedBox(width: 268, child: controls)
+              ])
+            : Column(children: [input, controls]),
       ),
     );
   }

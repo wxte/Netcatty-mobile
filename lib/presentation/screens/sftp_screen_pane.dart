@@ -38,6 +38,7 @@ class _SftpPane extends StatefulWidget {
 class _SftpPaneState extends State<_SftpPane> {
   late String path = widget.service.rootPath;
   var _loading = false;
+  RemoteEntry? _opening;
   var _listGeneration = 0;
   Object? _error;
   List<RemoteEntry> _entries = const [];
@@ -85,6 +86,7 @@ class _SftpPaneState extends State<_SftpPane> {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.service, widget.service)) {
       _locationVersion++;
+      _opening = null;
       _selected.clear();
       _selecting = false;
       path = widget.service.rootPath;
@@ -136,7 +138,7 @@ class _SftpPaneState extends State<_SftpPane> {
                         child: Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 7,
-                            vertical: 6,
+                            vertical: 9,
                           ),
                           decoration: BoxDecoration(
                             color:
@@ -190,7 +192,7 @@ class _SftpPaneState extends State<_SftpPane> {
                 ),
               ),
               SizedBox(
-                height: 38,
+                height: 44,
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: [
@@ -248,76 +250,80 @@ class _SftpPaneState extends State<_SftpPane> {
               if (_loading) const LinearProgressIndicator(minHeight: 2),
               ValueListenableBuilder<FileSelection?>(
                   valueListenable: widget.clipboard,
-                  builder: (context, clipboard, _) => Wrap(
-                          alignment: WrapAlignment.center,
-                          spacing: 2,
-                          children: [
-                            if (_selecting) ...[
-                              TextButton(
-                                  onPressed: () => setState(() {
-                                        if (_selected.length ==
-                                            _entries.length) {
-                                          _selected.clear();
-                                        } else {
-                                          _selected.addAll(
-                                              _entries.map((e) => e.path));
-                                        }
-                                      }),
-                                  child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        const LText('全选'),
-                                        Text(' (${_selected.length})'),
-                                      ])),
-                              IconButton(
-                                  tooltip: localized('复制'),
-                                  onPressed: _selected.isEmpty
-                                      ? null
-                                      : () => _copySelection(false),
-                                  icon: const Icon(Icons.copy)),
-                              IconButton(
-                                  tooltip: localized('剪切'),
-                                  onPressed: _selected.isEmpty
-                                      ? null
-                                      : () => _copySelection(true),
-                                  icon: const Icon(Icons.cut)),
-                              if (service.isLocal ||
-                                  service.supportsArchiveExtraction)
-                                IconButton(
-                                    tooltip: localized('压缩'),
-                                    onPressed: _selected.isEmpty || _extracting
-                                        ? null
-                                        : _compressSelection,
-                                    icon:
-                                        const Icon(Icons.folder_zip_outlined)),
-                              IconButton(
-                                  tooltip: localized('删除所选文件'),
-                                  onPressed: _selected.isEmpty
-                                      ? null
-                                      : _deleteSelection,
-                                  icon: const Icon(Icons.delete_outline)),
-                              IconButton(
-                                  tooltip: localized('取消多选'),
-                                  onPressed: () => setState(() {
-                                        _selecting = false;
-                                        _selected.clear();
-                                      }),
-                                  icon: const Icon(Icons.close)),
-                            ],
-                            if (clipboard != null) ...[
-                              TextButton.icon(
-                                  onPressed: () =>
-                                      widget.onPaste(clipboard, service, path),
-                                  icon: const Icon(Icons.paste),
-                                  label: LText(
-                                      '${localized('粘贴')} (${clipboard.entries.length})')),
-                              IconButton(
-                                  tooltip: localized('清空文件剪贴板'),
-                                  onPressed: () =>
-                                      widget.clipboard.value = null,
-                                  icon: const Icon(Icons.clear)),
-                            ],
-                          ])),
+                  builder: (context, clipboard, _) => Row(children: [
+                        if (_selecting)
+                          IconButton(
+                              tooltip: localized('取消多选'),
+                              onPressed: () => setState(() {
+                                    _selecting = false;
+                                    _selected.clear();
+                                  }),
+                              icon: const Icon(Icons.close)),
+                        Expanded(
+                            child: SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: Row(children: [
+                                  if (_selecting) ...[
+                                    IconButton(
+                                        tooltip: localized('复制'),
+                                        onPressed: _selected.isEmpty
+                                            ? null
+                                            : () => _copySelection(false),
+                                        icon: const Icon(Icons.copy)),
+                                    IconButton(
+                                        tooltip: localized('剪切'),
+                                        onPressed: _selected.isEmpty
+                                            ? null
+                                            : () => _copySelection(true),
+                                        icon: const Icon(Icons.cut)),
+                                    TextButton(
+                                        onPressed: () => setState(() {
+                                              if (_selected.length ==
+                                                  _entries.length) {
+                                                _selected.clear();
+                                              } else {
+                                                _selected.addAll(_entries
+                                                    .map((e) => e.path));
+                                              }
+                                            }),
+                                        child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              const LText('全选'),
+                                              Text(' (${_selected.length})'),
+                                            ])),
+                                    if (service.isLocal ||
+                                        service.supportsArchiveExtraction)
+                                      IconButton(
+                                          tooltip: localized('压缩'),
+                                          onPressed:
+                                              _selected.isEmpty || _extracting
+                                                  ? null
+                                                  : _compressSelection,
+                                          icon: const Icon(
+                                              Icons.folder_zip_outlined)),
+                                    IconButton(
+                                        tooltip: localized('删除所选文件'),
+                                        onPressed: _selected.isEmpty
+                                            ? null
+                                            : _deleteSelection,
+                                        icon: const Icon(Icons.delete_outline)),
+                                  ],
+                                  if (clipboard != null) ...[
+                                    TextButton.icon(
+                                        onPressed: () => widget.onPaste(
+                                            clipboard, service, path),
+                                        icon: const Icon(Icons.paste),
+                                        label: LText(
+                                            '${localized('粘贴')} (${clipboard.entries.length})')),
+                                    IconButton(
+                                        tooltip: localized('清空文件剪贴板'),
+                                        onPressed: () =>
+                                            widget.clipboard.value = null,
+                                        icon: const Icon(Icons.clear)),
+                                  ],
+                                ])))
+                      ])),
               if (_extracting) const LinearProgressIndicator(minHeight: 2),
               if (_extracting) LText(_archiveStatus),
               if (_transfer != null)
@@ -378,6 +384,7 @@ class _SftpPaneState extends State<_SftpPane> {
             .primaryContainer
             .withValues(alpha: .4),
         dense: true,
+        minTileHeight: 46,
         visualDensity: compact
             ? const VisualDensity(horizontal: -4, vertical: -3)
             : VisualDensity.compact,
@@ -386,11 +393,15 @@ class _SftpPaneState extends State<_SftpPane> {
             ? Checkbox(
                 value: _selected.contains(entry.path),
                 onChanged: (_) => _toggleEntry(entry))
-            : Icon(
-                entry.isDirectory ? Icons.folder : _fileIcon(entry.name),
-                size: compact ? 20 : 23,
-                color: entry.isDirectory ? const Color(0xfff59e0b) : null,
-              ),
+            : identical(_opening, entry)
+                ? const SizedBox.square(
+                    dimension: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2))
+                : Icon(
+                    entry.isDirectory ? Icons.folder : _fileIcon(entry.name),
+                    size: compact ? 20 : 23,
+                    color: entry.isDirectory ? const Color(0xfff59e0b) : null,
+                  ),
         title: LText(
           entry.name,
           maxLines: 1,
@@ -480,11 +491,10 @@ class _SftpPaneState extends State<_SftpPane> {
 
   Widget _toolbar(IconData icon, String tooltip, VoidCallback? onPressed) =>
       IconButton(
-        tooltip: tooltip,
+        tooltip: localized(tooltip),
         onPressed: onPressed,
         padding: EdgeInsets.zero,
-        constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-        visualDensity: VisualDensity.compact,
+        constraints: const BoxConstraints(minWidth: 32, minHeight: 44),
         iconSize: 20,
         icon: Icon(icon),
       );
@@ -522,6 +532,7 @@ class _SftpPaneState extends State<_SftpPane> {
     if (!service.isLocal) return;
     setState(() {
       _locationVersion++;
+      _opening = null;
       _selected.clear();
       _selecting = false;
       path = service.rootPath;
@@ -551,6 +562,7 @@ class _SftpPaneState extends State<_SftpPane> {
   void _open(String value) {
     setState(() {
       _locationVersion++;
+      _opening = null;
       _selected.clear();
       _selecting = false;
       path = value;
@@ -564,6 +576,7 @@ class _SftpPaneState extends State<_SftpPane> {
     if (service.isLocal) return;
     setState(() {
       _locationVersion++;
+      _opening = null;
       _selected.clear();
       _selecting = false;
       path = service.parentPath(filePath);
@@ -577,29 +590,37 @@ class _SftpPaneState extends State<_SftpPane> {
   void _up() => _open(service.parentPath(path));
 
   Future<void> _edit(RemoteEntry entry) async {
+    if (_opening != null) return;
     if (entry.size > 1024 * 1024) return _share(entry);
+    setState(() => _opening = entry);
     final version = _locationVersion;
     try {
       final source = service;
       final content = await source.readText(entry.path);
-      if (!mounted || !_stillHere(version)) return;
-      await showDialog<void>(
-        context: context,
-        builder: (context) => Dialog.fullscreen(
-          child: SftpEditor(
-              name: entry.name,
-              content: content,
-              onSave: (value) async {
-                if (!mounted || version != _locationVersion) {
-                  throw StateError(localized(_locationChanged));
-                }
-                await source.writeText(entry.path, value);
-              }),
-        ),
-      );
+      if (!mounted ||
+          !_stillHere(version) ||
+          !TickerMode.valuesOf(context).enabled ||
+          ModalRoute.of(context)?.isCurrent == false) {
+        return;
+      }
+      await Navigator.of(context).push(MaterialPageRoute<void>(
+        builder: (context) => SftpEditor(
+            name: entry.name,
+            content: content,
+            onSave: (value) async {
+              if (!mounted || version != _locationVersion) {
+                throw StateError(localized(_locationChanged));
+              }
+              await source.writeText(entry.path, value);
+            }),
+      ));
       await refresh();
     } catch (error) {
       _message('$error');
+    } finally {
+      if (mounted && version == _locationVersion) {
+        setState(() => _opening = null);
+      }
     }
   }
 
@@ -868,13 +889,21 @@ class _SftpPaneState extends State<_SftpPane> {
   }
 
   Future<String?> _ask(String title, String hint, [String initial = '']) {
-    final controller = TextEditingController(text: initial);
+    var value = initial;
     return showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: LText(title),
-        content: TextField(
-          controller: controller,
+        content: TextFormField(
+          initialValue: initial,
+          onChanged: (text) => value = text,
+          onFieldSubmitted: (text) => Navigator.pop(context, text.trim()),
+          textInputAction: TextInputAction.done,
+          autocorrect: false,
+          enableSuggestions: false,
+          smartQuotesType: SmartQuotesType.disabled,
+          smartDashesType: SmartDashesType.disabled,
           autofocus: true,
           decoration: LInputDecoration(hintText: hint),
         ),
@@ -884,7 +913,7 @@ class _SftpPaneState extends State<_SftpPane> {
             child: const LText('取消'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, controller.text.trim()),
+            onPressed: () => Navigator.pop(context, value.trim()),
             child: const LText('确定'),
           ),
         ],

@@ -10,11 +10,101 @@ import 'package:netcatty_mobile/domain/models/settings.dart';
 import 'package:netcatty_mobile/infrastructure/ai/ai_agent.dart';
 import 'package:netcatty_mobile/infrastructure/ai/ai_service.dart';
 import 'package:netcatty_mobile/infrastructure/ai/ai_workspace.dart';
+import 'package:netcatty_mobile/presentation/localization/localized_widgets.dart';
 import 'package:netcatty_mobile/presentation/widgets/ai_chat_sheet.dart';
 import 'package:netcatty_mobile/presentation/widgets/ai_panel.dart';
 import 'package:netcatty_mobile/presentation/widgets/catty_panel_host.dart';
 
 void main() {
+  for (final locale in ['zh-CN', 'en']) {
+    for (final screen in const [
+      (393.0, 852.0, 330.0, 56.0),
+      (320.0, 568.0, 243.0, 20.0),
+      (852.0, 393.0, 194.0, 0.0)
+    ]) {
+      testWidgets('mobile panel, keyboard, minimize - $screen $locale',
+          (tester) async {
+        NetcattyLocalizations.use(locale);
+        addTearDown(() => NetcattyLocalizations.use('zh-CN'));
+        final view = tester.view;
+        view.devicePixelRatio = 1.0;
+        view.physicalSize = Size(screen.$1, screen.$2);
+        view.padding =
+            FakeViewPadding(top: screen.$4, bottom: screen.$2 > 600 ? 34 : 0);
+        addTearDown(view.reset);
+        final chat = _Chat();
+        await chat.open(tester);
+        await _tap(tester, 'ai-sessions-picker');
+        await tester.drag(find.byType(ListView).last, const Offset(0, -500));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(_key('ai-session-T2'));
+        await _tap(tester, 'ai-session-T2');
+        await _tap(tester, 'ai-sessions-apply');
+        await _tap(tester, 'ai-chat-reasoning-selector');
+        await tester.ensureVisible(find.text(localized('思考：Ultra')).last);
+        await tester.tap(find.text(localized('思考：Ultra')).last);
+        await tester.pumpAndSettle();
+        await _tap(tester, 'ai-ultra-confirm');
+        await tester.enterText(_key('ai-chat-input'), 'waiting');
+        view.viewInsets = FakeViewPadding(bottom: screen.$3);
+        view.padding = FakeViewPadding(top: screen.$4);
+        await tester.pumpAndSettle();
+        await _tap(tester, 'ai-chat-minimize');
+        expect(_key('ai-chat-restore').hitTestable(), findsOneWidget);
+        await tester.tap(_key('terminal'));
+        await tester.pump();
+        tester.testTextInput.enterText('typing');
+        await tester.pump();
+        await _tap(tester, 'ai-chat-restore');
+        view.viewInsets = const FakeViewPadding();
+        await tester.pumpAndSettle();
+        expect(find.text('waiting'), findsOneWidget);
+        expect(find.text(localized('思考：Ultra')), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+    }
+  }
+
+  testWidgets(
+      'pull down on header restores to original size without losing draft',
+      (tester) async {
+    final chat = _Chat();
+    await chat.open(tester);
+    final panel = _key('ai-resizable-panel');
+    final size = tester.getSize(panel);
+    await tester.enterText(_key('ai-chat-input'), 'still editing');
+    await tester.drag(_key('ai-resize-handle'), const Offset(0, 320));
+    await tester.pumpAndSettle();
+    expect(_key('ai-chat-restore'), findsOneWidget);
+    await _tap(tester, 'ai-chat-restore');
+    expect(tester.getSize(panel), size);
+    expect(find.text('still editing'), findsOneWidget);
+    expect(chat.closed, isFalse);
+  });
+
+  testWidgets(
+      'landscape keyboard can be dismissed by header without closing chat',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(812, 375);
+    addTearDown(tester.view.reset);
+    final chat = _Chat();
+    await chat.open(tester);
+    await tester.enterText(_key('ai-chat-input'), 'still\nediting');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 212);
+    await tester.pumpAndSettle();
+    final underlying = tester.element(_key('terminal'));
+    expect(MediaQuery.viewInsetsOf(underlying).bottom, 0);
+    chat.primaryConnected = false;
+    await _tap(tester, 'ai-chat-send');
+    expect(_key('ai-chat-error'), findsOneWidget);
+    await tester.drag(_key('ai-resize-handle'), const Offset(0, 100));
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isFalse);
+    expect(_key('ai-chat-minimize'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
       'minimize releases terminal input and preserves group, history '
       'and draft until confirmed close', (tester) async {

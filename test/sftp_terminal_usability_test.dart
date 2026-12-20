@@ -24,6 +24,46 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xterm2/xterm.dart';
 
 void main() {
+  testWidgets(
+      'on a narrow phone pending taps open one file and Done creates a folder',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final repository = await VaultRepository.open();
+    final source = _DelayedOpenService('local')..files['/a.txt'] = Uint8List(1);
+    await tester.binding.setSurfaceSize(const Size(320, 568));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(ProviderScope(
+      overrides: [vaultRepositoryProvider.overrideWithValue(repository)],
+      child: MaterialApp(
+          theme: ThemeData(platform: TargetPlatform.iOS),
+          home: Scaffold(body: SftpScreen(localService: Future.value(source)))),
+    ));
+    await tester.pumpAndSettle();
+    await tester.longPress(find.text('a.txt').first);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('取消多选').hitTestable(), findsOneWidget);
+    await tester.tap(find.byTooltip('取消多选'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('a.txt').first);
+    await tester.pump();
+    await tester.tap(find.text('a.txt').first);
+    await tester.pump();
+    expect(source.reads, 1);
+    source.pending.complete('test file');
+    await tester.pumpAndSettle();
+    expect(find.text('test file'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.text('test file'), findsNothing);
+    await tester.tap(find.byTooltip('新建').first);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'my-folder');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(source.directories, contains('/my-folder'));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('a pending mkdir cannot follow a disconnected host to the phone',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
@@ -841,6 +881,17 @@ class _MemoryMountableTransferService extends _MemoryTransferService
 
   @override
   Future<bool> mount() async => true;
+}
+
+class _DelayedOpenService extends _MemoryMountableTransferService {
+  _DelayedOpenService(super.name);
+  final pending = Completer<String>();
+  int reads = 0;
+  @override
+  Future<String> readText(String path) {
+    reads++;
+    return pending.future;
+  }
 }
 
 class _DelayedListingService extends _MemoryMountableTransferService {

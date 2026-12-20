@@ -211,6 +211,7 @@ class _TerminalPane extends StatefulWidget {
     this.tapToKeyboard = true,
     this.imeSuggestions = false,
     this.keyboard,
+    this.onFocused,
   });
   final ActiveTerminalSession session;
   final double fontSize;
@@ -226,6 +227,7 @@ class _TerminalPane extends StatefulWidget {
 
   /// Set only on the pane that receives toolbar keyboard requests.
   final _TerminalKeyboardBridge? keyboard;
+  final VoidCallback? onFocused;
 
   @override
   State<_TerminalPane> createState() => _TerminalPaneState();
@@ -268,6 +270,9 @@ class _TerminalPaneState extends State<_TerminalPane> {
     }
     if (!identical(oldWidget.keyboard, widget.keyboard)) {
       oldWidget.keyboard?.detach(this);
+      if (widget.keyboard == null && _focusNode.hasFocus) {
+        _focusNode.unfocus();
+      }
       widget.keyboard
           ?.attach(this, _showKeyboard, focused: _focusNode.hasFocus);
     }
@@ -302,7 +307,10 @@ class _TerminalPaneState extends State<_TerminalPane> {
     super.dispose();
   }
 
-  void _onFocusChanged() => widget.keyboard?.report(this, _focusNode.hasFocus);
+  void _onFocusChanged() {
+    widget.keyboard?.report(this, _focusNode.hasFocus);
+    if (_focusNode.hasFocus) widget.onFocused?.call();
+  }
 
   bool get _scrolledToBottom {
     if (!_scrollController.hasClients) return true;
@@ -499,6 +507,9 @@ class _TerminalPaneState extends State<_TerminalPane> {
               simulateScroll: false,
               key: _terminalViewKey,
               controller: _controller,
+              // Select the pane even if the user has disabled opening
+              // the keyboard on tap, without treating a hold as a tap.
+              onTapUp: (_, __) => widget.onFocused?.call(),
               onLongPressStart: _onLongPress,
               scrollController: _scrollController,
               theme: theme,
@@ -514,7 +525,9 @@ class _TerminalPaneState extends State<_TerminalPane> {
               keepImeContext: widget.imeSuggestions && !widget.secureKeyboard,
               deleteDetection: true,
               focusNode: _focusNode,
-              autofocus: !widget.pictureInPicture && widget.tapToKeyboard,
+              autofocus: widget.keyboard != null &&
+                  !widget.pictureInPicture &&
+                  widget.tapToKeyboard,
               padding: const EdgeInsets.all(8),
               textStyle: TerminalStyle(
                   fontSize: widget.fontSize, fontFamily: 'monospace'),

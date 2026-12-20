@@ -117,7 +117,7 @@ class GlassIconButton extends StatelessWidget {
     required this.icon,
     this.onPressed,
     this.tooltip,
-    this.size = 40,
+    this.size = 44,
   });
 
   final Widget icon;
@@ -175,7 +175,9 @@ class _PressScaleState extends State<PressScale> {
         onPointerUp: (_) => _set(false),
         onPointerCancel: (_) => _set(false),
         child: AnimatedScale(
-          scale: _pressed ? widget.scale : 1,
+          scale: _pressed && !MediaQuery.disableAnimationsOf(context)
+              ? widget.scale
+              : 1,
           duration: Duration(milliseconds: _pressed ? 90 : 220),
           curve: _pressed ? Curves.easeOut : Curves.easeOutBack,
           child: widget.child,
@@ -222,7 +224,8 @@ class GlassTabBar extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final dark = Theme.of(context).brightness == Brightness.dark;
     return Padding(
-      padding: EdgeInsets.fromLTRB(14, 0, 14, bottomGap(context)),
+      padding: EdgeInsets.fromLTRB(MediaQuery.paddingOf(context).left + 14, 0,
+          MediaQuery.paddingOf(context).right + 14, bottomGap(context)),
       // No backdrop blur: the bar sits over scrolling lists, where a blur
       // would be recomputed every frame. A 95% tint reads the same.
       child: GlassSurface(
@@ -237,8 +240,10 @@ class GlassTabBar extends StatelessWidget {
               return Stack(
                 children: [
                   AnimatedPositioned(
-                    duration: const Duration(milliseconds: 420),
-                    curve: const Cubic(0.34, 1.32, 0.64, 1),
+                    duration: MediaQuery.disableAnimationsOf(context)
+                        ? Duration.zero
+                        : const Duration(milliseconds: 250),
+                    curve: Curves.easeOutCubic,
                     left: inset + slot * selectedIndex,
                     top: inset,
                     bottom: inset,
@@ -309,6 +314,7 @@ class _GlassTab extends StatelessWidget {
       button: true,
       selected: selected,
       label: item.label,
+      onTap: onTap,
       excludeSemantics: true,
       child: PressScale(
         scale: 0.9,
@@ -319,7 +325,9 @@ class _GlassTab extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               AnimatedSwitcher(
-                duration: const Duration(milliseconds: 180),
+                duration: MediaQuery.disableAnimationsOf(context)
+                    ? Duration.zero
+                    : const Duration(milliseconds: 150),
                 child: Icon(
                   selected ? item.selectedIcon : item.icon,
                   key: ValueKey(selected),
@@ -328,18 +336,22 @@ class _GlassTab extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 2),
-              Text(
-                item.label,
-                maxLines: 1,
-                overflow: TextOverflow.fade,
-                softWrap: false,
-                style: TextStyle(
-                  fontSize: 10.5,
-                  height: 1.2,
-                  color: color,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                ),
-              ),
+              Flexible(
+                  child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        item.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.fade,
+                        softWrap: false,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          height: 1.2,
+                          color: color,
+                          fontWeight:
+                              selected ? FontWeight.w700 : FontWeight.w500,
+                        ),
+                      ))),
             ],
           ),
         ),

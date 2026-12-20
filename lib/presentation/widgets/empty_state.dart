@@ -16,7 +16,9 @@ class EmptyState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Center(
-        child: Padding(
+        child: SingleChildScrollView(
+          primary: false,
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           padding: const EdgeInsets.all(32),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -24,7 +26,9 @@ class EmptyState extends StatelessWidget {
               Icon(icon,
                   size: 48, color: Theme.of(context).colorScheme.primary),
               const SizedBox(height: 16),
-              LText(title, style: Theme.of(context).textTheme.titleLarge),
+              LText(title,
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.titleLarge),
               const SizedBox(height: 8),
               LText(
                 subtitle,
