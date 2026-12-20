@@ -1,7 +1,28 @@
 const englishTranslations = <String, String>{
   '选择终端': 'Select terminals',
-  '所选终端沿用当前权限。关闭面板后，分组和多会话记录会清除。':
-      'Selected terminals use the current permissions. Closing this panel clears the group and its chat history.',
+  '所选终端沿用当前权限。收起后保留分组和对话，关闭 Catty 后清除。':
+      'Selected terminals share your current permissions. Minimizing keeps the group and conversation. Closing Catty clears them.',
+  '收起 Catty': 'Minimize Catty',
+  '选择服务商': 'Select provider',
+  '原终端已断开，请关闭 Catty 后从已连接的终端重新打开。':
+      'The original terminal disconnected. Close Catty and reopen it from a connected terminal.',
+  '服务商配置已更改，请点右上角菜单重新选择服务商。':
+      'Provider settings changed. Reselect a provider in the top-right menu.',
+  '恢复 Catty': 'Restore Catty',
+  '关闭 Catty': 'Close Catty',
+  '关闭 Catty？': 'Close Catty?',
+  '关闭会停止后续步骤，清除分组对话和草稿。暂时离开可点顶部向下箭头收起。':
+      'Closing stops further steps and clears group chats and drafts. Tap the down arrow to minimize and come back later.',
+  '已回答': 'Replied',
+  '处理中': 'Working',
+  '出错': 'Error',
+  '思考：已关闭': 'Reasoning off',
+  '启用 Ultra（测试版）？': 'Enable Ultra (beta)?',
+  '启用 Ultra': 'Enable Ultra',
+  '使用 Max 思考强度，并允许模型按需调度最多 3 个并发子智能体。它们共用当前终端权限和命令额度。需要服务商支持多智能体，可能增加用量和费用。':
+      'Use Max reasoning with up to 3 concurrent subagents as needed. They share terminal permissions and the command limit. Requires multi-agent support and may increase usage and cost.',
+  '上次请求的档位已获服务商确认': 'Provider confirmed the last effort setting',
+  '上次已发送该档位，服务商未回显': 'Effort sent but not echoed by provider',
   '提问时会将所选终端的近期输出发送给 AI。':
       'When you ask a question, recent output from the selected terminals is sent to AI.',
   '终端输出上传已关闭。开启后会将所选终端的近期输出发送给 AI。':
@@ -807,6 +828,33 @@ const englishTranslations = <String, String>{
 /// Ordered fragments cover dynamic values and infrastructure errors that are
 /// ultimately rendered by a localized text widget.
 const englishReplacements = <(String, String)>[
+  ('思考：极高', 'Effort: XHigh'),
+  ('思考：最高 (Max)', 'Effort: Max'),
+  ('思考：Ultra', 'Effort: Ultra'),
+  ('思考：极低', 'Effort: Minimal'),
+  ('思考：低', 'Effort: Low'),
+  ('思考：中', 'Effort: Medium'),
+  ('思考：高', 'Effort: High'),
+  ('处理中', 'Working'),
+  ('已回答', 'Replied'),
+  ('待确认', 'Approval'),
+  ('出错', 'Error'),
+  (
+    '当前模型或服务商不支持所选思考强度，请更换模型或选择模型默认',
+    'This model or provider does not support the selected effort. Change the model or select model default.'
+  ),
+  (
+    '服务商返回的思考强度与所选档位不一致，已停止处理',
+    'Stopped because the provider returned a different reasoning effort.'
+  ),
+  (
+    '服务商未确认启用 Ultra 多智能体，请更换模型或服务商',
+    'The provider did not confirm Ultra multi-agent mode. Change the model or provider.'
+  ),
+  (
+    '本轮命令数量超过剩余额度，已停止本批操作',
+    'This batch exceeds the remaining command limit. No commands from this batch were run.'
+  ),
   ('无法读取网络连接', 'Unable to read network connections'),
   ('无法读取进程列表', 'Unable to read the process list'),
   (
@@ -1588,6 +1636,8 @@ const englishReplacements = <(String, String)>[
   ('当前', 'current '),
   ('最新', 'latest '),
   ('版本', 'version'),
+  ('思考强度', 'reasoning effort'),
+  ('推理强度', 'reasoning effort'),
   ('个', ''),
   ('台', ''),
   ('秒', ' seconds'),

@@ -15,6 +15,7 @@ import '../../application/settings_controller.dart';
 import '../../application/vault_controller.dart';
 import '../../infrastructure/ai/ai_service.dart';
 import '../widgets/ai_panel.dart';
+import '../widgets/catty_panel_host.dart';
 import '../widgets/ai_providers_page.dart';
 import '../../infrastructure/ssh/ssh_service.dart';
 import '../../infrastructure/ssh/terminal_picture_in_picture_service.dart';
@@ -538,7 +539,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
   bool _openingAi = false;
 
   Future<void> _openAi(ActiveTerminalSession session) async {
-    if (_openingAi) return;
+    final host = CattyPanelHost.maybeOf(context);
+    if (_openingAi) {
+      host?.restore();
+      return;
+    }
     _openingAi = true;
     // Chat needs its own idle/connect timeouts; the shared sync HTTP client
     // intentionally imposes a shorter header timeout.
@@ -578,18 +583,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
             .read(liveActivityControllerProvider)
             .requestNotificationPermission());
       }
-      await showModalBottomSheet<void>(
-        context: context,
-        useSafeArea: true,
-        isScrollControlled: true,
-        backgroundColor: Colors.transparent,
-        enableDrag: false,
-        builder: (context) => ResizableAiPanel(
-          builder: (onResize) => AiChatSheet(
+      final panel = ResizableAiPanel(
+        builder: (onResize) => Consumer(
+          builder: (context, panelRef, _) => AiChatSheet(
+            onMinimize: host?.minimize,
+            onClose: host?.close,
             onResize: onResize,
             handleKeyboardInsets: false,
             host: session.host,
-            settings: settings,
+            settings: panelRef.watch(settingsControllerProvider),
             apiKey: apiKey,
             service: service,
             initialMessages: remember ? history.messages : const [],
@@ -607,6 +609,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                   .update(current.copyWith(aiIncludeTerminalContext: enabled));
             },
             terminalContext: directory.primary.readTerminal,
+            primaryConnected: directory.primary.isConnected,
             availableSessions: directory.available,
             onTargetCommand: directory.send,
             onModelChanged: (model) async {
@@ -626,6 +629,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
             commandRunner: directory.primary.runner,
             onBackgroundAlert: (kind, title, body) {
               if (!mounted) return;
+              host?.status(kind);
               ref.read(liveActivityControllerProvider).cattyStatus(CattyAlert(
                     kind: kind,
                     title: title,
@@ -645,6 +649,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
           ),
         ),
       );
+      if (host != null) {
+        await host.open(panel);
+      } else {
+        await showModalBottomSheet<void>(
+          context: context,
+          useSafeArea: true,
+          isScrollControlled: true,
+          backgroundColor: Colors.transparent,
+          enableDrag: false,
+          builder: (_) => panel,
+        );
+      }
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(

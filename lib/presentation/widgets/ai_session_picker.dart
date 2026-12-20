@@ -122,7 +122,7 @@ Future<List<AiSessionTarget>?> pickAiSessions(
                         children: [
                           LText('选择终端', style: theme.textTheme.titleLarge),
                           const SizedBox(height: 8),
-                          const LText('所选终端沿用当前权限。关闭面板后，分组和多会话记录会清除。'),
+                          const LText('所选终端沿用当前权限。收起后保留分组和对话，关闭 Catty 后清除。'),
                           const SizedBox(height: 6),
                           LText(
                             uploadsEnabled

@@ -253,6 +253,14 @@ void main() {
         return _chatResponse('ok');
       })),
     ))));
+    expect(find.text('思考：已关闭'), findsOneWidget);
+    expect(find.text('思考：高'), findsNothing);
+    expect(
+        tester
+            .widget<PopupMenuButton<String>>(
+                find.byKey(const ValueKey('ai-chat-reasoning-selector')))
+            .enabled,
+        isFalse);
     await tester.enterText(
         find.byKey(const ValueKey('ai-chat-input')), 'hello');
     await tester.tap(find.byKey(const ValueKey('ai-chat-send')));
@@ -483,6 +491,99 @@ void main() {
 
     expect(changedEfforts, ['high']);
     expect(requestBody['reasoning_effort'], 'high');
+    await tester.tap(selector);
+    await tester.pumpAndSettle();
+    expect(find.text('上次已发送该档位，服务商未回显'), findsOneWidget);
+    expect(find.byIcon(Icons.verified_outlined), findsNothing);
+  });
+
+  testWidgets(
+      'Astra effort menu sends distinct wire values and shows confirmation',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 780));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final saved = <String>[];
+    final sent = <http.Request>[];
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: _testSheet(
+      settings: const AppSettings(aiModel: 'gpt-6.3-astra'),
+      service: AiService(client: MockClient((req) async {
+        sent.add(req);
+        final body = jsonDecode(req.body) as Map;
+        return http.Response(
+            jsonEncode({
+              if (body['reasoning'] != null) ...{
+                'reasoning': body['reasoning'],
+                'multi_agent': body['multi_agent'],
+                'output': [
+                  {
+                    'type': 'message',
+                    'phase': 'final_answer',
+                    'agent': {'agent_name': '/root'},
+                    'content': [
+                      {'type': 'output_text', 'text': 'ok'}
+                    ],
+                  }
+                ],
+              } else ...{
+                'reasoning_effort': body['reasoning_effort'],
+                'choices': [
+                  {
+                    'message': {'content': 'ok'}
+                  }
+                ],
+              }
+            }),
+            200);
+      })),
+      onReasoningEffortChanged: (value) async => saved.add(value),
+    ))));
+    final selector = find.byKey(const ValueKey('ai-chat-reasoning-selector'));
+    for (final entry in const {
+      '低': 'low',
+      '中': 'medium',
+      '高': 'high',
+      '极高': 'xhigh',
+      '最高 (Max)': 'max',
+      'Ultra': 'ultra',
+    }.entries) {
+      await tester.tap(selector);
+      await tester.pumpAndSettle();
+      expect(find.text('思考：极低'), findsNothing);
+      if (sent.isNotEmpty) {
+        expect(find.text('上次请求的档位已获服务商确认'), findsOneWidget);
+      }
+      await tester.tap(find.text('思考：${entry.key}').last);
+      await tester.pumpAndSettle();
+      if (entry.value == 'ultra') {
+        expect(saved.last, 'max');
+        await tester.tap(find.byKey(const ValueKey('ai-ultra-confirm')));
+        await tester.pumpAndSettle();
+      }
+      expect(saved.last, entry.value);
+      expect(find.byIcon(Icons.verified_outlined), findsNothing);
+      await tester.enterText(
+          find.byKey(const ValueKey('ai-chat-input')), 'test');
+      await tester.tap(find.byKey(const ValueKey('ai-chat-send')));
+      await tester.pumpAndSettle();
+      expect(sent.length, saved.length);
+      final req = sent.last;
+      final body = jsonDecode(req.body) as Map;
+      expect(body['model'], 'gpt-6.3-astra');
+      if (entry.value == 'ultra' || entry.value == 'max') {
+        expect(req.url.path, endsWith('/responses'));
+        expect(body['reasoning'], {'effort': 'max'});
+        expect(body.containsKey('multi_agent'), entry.value == 'ultra');
+        if (entry.value == 'ultra') {
+          expect(body['multi_agent']['enabled'], true);
+          expect(req.headers['OpenAI-Beta'], 'responses_multi_agent=v1');
+        }
+      } else {
+        expect(body['reasoning_effort'], entry.value);
+      }
+      expect(find.byIcon(Icons.verified_outlined), findsOneWidget);
+    }
   });
 
   testWidgets('older chat history is summarized before the next request',

@@ -12,6 +12,7 @@ import 'screens/sftp_screen.dart';
 import 'screens/snippets_screen.dart';
 import 'screens/terminal_screen.dart';
 import 'screens/vault_screen.dart';
+import 'widgets/catty_panel_host.dart';
 import 'widgets/custom_background.dart';
 import 'widgets/glass.dart';
 
@@ -39,7 +40,7 @@ class HomeShell extends ConsumerWidget {
       index,
       terminalFullscreen || terminalPictureInPicture,
     );
-    return PopScope(
+    return CattyPanelHost(
       canPop: !hideNavigation,
       onPopInvokedWithResult: (didPop, result) {
         if (!didPop && hideNavigation) {

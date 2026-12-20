@@ -28,6 +28,22 @@ void main() {
     expect(restored.aiReasoningEffort, 'high');
   });
 
+  test('all reasoning levels and Ultra survive saving and reopening', () {
+    for (final value in [
+      'default',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+      'ultra'
+    ]) {
+      final settings = AppSettings(aiReasoningEffort: value);
+      expect(AppSettings.fromJson(settings.toJson()).aiReasoningEffort, value);
+    }
+  });
+
   test('unsupported reasoning effort falls back to provider default', () {
     final settings = AppSettings.fromJson({
       'aiReasoningEffort': 'ultra-unknown',

@@ -32,11 +32,14 @@ class AiChatSheet extends StatefulWidget {
     this.rememberHistory = true,
     this.profiles = const [],
     this.onResize,
+    this.onMinimize,
+    this.onClose,
     this.handleKeyboardInsets = true,
     this.onTerminalContextChanged,
     this.initialProfileId,
     this.initialProfileModel,
     this.commandRunner,
+    this.primaryConnected,
     this.availableSessions,
     this.onTargetCommand,
     this.onApprovalModeChanged,
@@ -60,6 +63,8 @@ class AiChatSheet extends StatefulWidget {
   final bool rememberHistory;
   final List<AiProviderProfile> profiles;
   final GestureDragUpdateCallback? onResize;
+  final VoidCallback? onMinimize;
+  final VoidCallback? onClose;
   final bool handleKeyboardInsets;
   final Future<void> Function(bool enabled)? onTerminalContextChanged;
 
@@ -67,6 +72,7 @@ class AiChatSheet extends StatefulWidget {
   /// connections that cannot open a separate channel (e.g. Telnet): Catty
   /// then only suggests commands.
   final AgentCommandRunner? commandRunner;
+  final bool Function()? primaryConnected;
   final List<AiSessionTarget> Function()? availableSessions;
   final void Function(AiSessionTarget target, String text, bool execute)?
       onTargetCommand;
@@ -89,6 +95,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
   late final List<AiChatMessage> _messages;
   late String _selectedModel;
   late String _selectedReasoningEffort;
+  bool? _effortConfirmed;
   final _input = TextEditingController();
   final _scroll = ScrollController();
   var _sending = false;
@@ -97,6 +104,10 @@ class _AiChatSheetState extends State<AiChatSheet> {
   String? _contextOverride;
   AiCancellation? _operation;
   AiProviderProfile? _profile;
+  late List<AiProviderProfile> _profiles;
+  StreamSubscription<List<AiProviderProfile>>? _profileChanges;
+  bool _needsProvider = false;
+  static const _providerChanged = '服务商配置已更改，请点右上角菜单重新选择服务商。';
   late bool _includeContext, _remember;
   bool _hideIdentity = true, _redact = true;
   bool _commandReview = false;
@@ -154,6 +165,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
         (expanding ? saved : _panelHistory['']!);
     setState(() {
       _group = next;
+      _effortConfirmed = null;
       _contextOverride = null;
       _error = null;
       _messages
@@ -212,10 +224,11 @@ class _AiChatSheetState extends State<AiChatSheet> {
             initialMessages.length - maxAiChatHistoryMessages,
           );
     _selectedModel = widget.settings.aiModel;
-    _profile = widget.profiles
-            .where((p) => p.id == widget.initialProfileId)
-            .firstOrNull ??
-        widget.profiles.firstOrNull;
+    _profiles = widget.profiles;
+    _profileChanges = widget.workspace?.profileChanges.listen(_updateProfiles);
+    _profile =
+        _profiles.where((p) => p.id == widget.initialProfileId).firstOrNull ??
+            _profiles.firstOrNull;
     if (_profile != null) {
       _selectedModel = _profile!.models.contains(widget.initialProfileModel)
           ? widget.initialProfileModel!
@@ -226,6 +239,80 @@ class _AiChatSheetState extends State<AiChatSheet> {
     _summary = widget.initialSummary;
     _includeContext = widget.settings.aiIncludeTerminalContext;
     _remember = widget.rememberHistory;
+  }
+
+  void _updateProfiles(List<AiProviderProfile> profiles) {
+    if (!mounted) return;
+    setState(() {
+      _profiles = profiles;
+      final current = _profile;
+      if (current == null) return;
+      final next = profiles.where((p) => p.id == current.id).firstOrNull;
+      if (next != null &&
+          next.endpoint == current.endpoint &&
+          next.apiKey == current.apiKey &&
+          next.reasoning == current.reasoning &&
+          next.jsonMode == current.jsonMode &&
+          next.models.contains(_selectedModel)) {
+        _profile = next;
+        return;
+      }
+      // Editing a provider from Settings must neither reuse old credentials
+      // nor transfer the conversation to another endpoint without consent.
+      _operation?.cancel();
+      _decide(false);
+      _profile = null;
+      _needsProvider = true;
+      _effortConfirmed = null;
+      _error = _providerChanged;
+    });
+  }
+
+  @override
+  void didUpdateWidget(AiChatSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // The settings tab remains accessible when Catty is minimized. Do not
+    // continue a tool loop using superseded execution or sharing permissions.
+    final settings = widget.settings;
+    final previous = oldWidget.settings;
+    if (previous.aiApprovalMode != settings.aiApprovalMode ||
+        previous.aiIncludeTerminalContext !=
+            settings.aiIncludeTerminalContext) {
+      final mode = AiApprovalMode.fromId(settings.aiApprovalMode);
+      if (_sending &&
+          (mode != _approval ||
+              _includeContext && !settings.aiIncludeTerminalContext)) {
+        _operation?.cancel();
+        _decide(false);
+      }
+      _approval = mode;
+      _includeContext = settings.aiIncludeTerminalContext;
+      if (!_includeContext) _contextOverride = null;
+    }
+  }
+
+  Future<void> _closePanel() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const LText('关闭 Catty？'),
+        content: const LText('关闭会停止后续步骤，清除分组对话和草稿。暂时离开可点顶部向下箭头收起。'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const LText('取消')),
+          FilledButton(
+            key: const ValueKey('ai-chat-close-confirm'),
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const LText('关闭'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    _operation?.cancel();
+    _decide(false);
+    widget.onClose?.call();
   }
 
   String _address(HostProfile host) =>
@@ -249,6 +336,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
 
   @override
   void dispose() {
+    _profileChanges?.cancel();
     if (_sending) widget.onBackgroundAlert?.call('idle', '', '');
     _decide(false);
     _operation?.cancel();
@@ -258,21 +346,35 @@ class _AiChatSheetState extends State<AiChatSheet> {
     super.dispose();
   }
 
+  bool _checkTargets() {
+    if (widget.primaryConnected?.call() == false) {
+      setState(() => _error = '原终端已断开，请关闭 Catty 后从已连接的终端重新打开。');
+      return false;
+    }
+    if (_group?.connected == false) {
+      setState(() => _error = '分组中的终端已断开，请重新选择终端');
+      return false;
+    }
+    return true;
+  }
+
   Future<void> _send(
       [String? suggestedPrompt, bool includeContext = true]) async {
     final prompt = (suggestedPrompt ?? _input.text).trim();
     if (prompt.isEmpty || _sending) return;
+    if (_needsProvider) {
+      setState(() => _error = _providerChanged);
+      return;
+    }
     if (prompt.length > 32000) {
       setState(() => _error = '单条消息过长，请缩短到 32000 字符以内');
       return;
     }
-    if (_group?.connected == false) {
-      setState(() => _error = '分组中的终端已断开，请重新选择终端');
-      return;
-    }
+    if (!_checkTargets()) return;
     final token = AiCancellation();
     _operation = token;
     setState(() {
+      _effortConfirmed = null;
       _sending = true;
       _partial = '';
       _error = null;
@@ -281,10 +383,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
     try {
       await _compact(token);
       token.check();
-      if (_group?.connected == false) {
-        setState(() => _error = '分组中的终端已断开，请重新选择终端');
-        return;
-      }
+      if (!_checkTargets()) return;
       final snapshot = includeContext ? _context : '';
       final history = _filteredHistory(_messages);
       setState(() {
@@ -334,7 +433,10 @@ class _AiChatSheetState extends State<AiChatSheet> {
         reply = await suggest();
       }
       if (!mounted) return;
-      setState(() => _appendMessage(reply));
+      setState(() {
+        _appendMessage(reply);
+        _effortConfirmed = token.effortConfirmed;
+      });
       _notifyMessagesChanged();
       final preview = cattyAlertPreview(
           reply.content.trim().isEmpty ? reply.command ?? '' : reply.content);
@@ -342,7 +444,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
       widget.onBackgroundAlert?.call('done', done, preview);
     } catch (error) {
       if (!mounted) return;
-      setState(() => _error = '$error');
+      setState(() => _error = _needsProvider ? _providerChanged : '$error');
       if (error is AiCancelled) {
         widget.onBackgroundAlert?.call('idle', '', '');
       } else {
@@ -582,6 +684,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
     final previous = _selectedModel;
     setState(() {
       _selectedModel = model;
+      _effortConfirmed = null;
       _error = null;
     });
     try {
@@ -601,8 +704,32 @@ class _AiChatSheetState extends State<AiChatSheet> {
 
   Future<void> _selectReasoningEffort(String effort) async {
     if (_sending || effort == _selectedReasoningEffort) return;
+    if (effort == 'ultra') {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: const LText('启用 Ultra（测试版）？'),
+          content: const SingleChildScrollView(
+            child: LText(
+                '使用 Max 思考强度，并允许模型按需调度最多 3 个并发子智能体。它们共用当前终端权限和命令额度。需要服务商支持多智能体，可能增加用量和费用。'),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(dialog, false),
+                child: const LText('取消')),
+            FilledButton(
+              key: const ValueKey('ai-ultra-confirm'),
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const LText('启用 Ultra'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+    }
     final previous = _selectedReasoningEffort;
     setState(() {
+      _effortConfirmed = null;
       _selectedReasoningEffort = effort;
       _error = null;
     });
@@ -658,6 +785,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
       _messages.clear();
       _contextOverride = null;
       _panelHistory.remove(_group?.key ?? '');
+      _effortConfirmed = null;
       _summary = '';
       _error = null;
     });
@@ -868,8 +996,8 @@ class _AiChatSheetState extends State<AiChatSheet> {
 
   Future<void> _selectProvider(String id) async {
     if (_sending) return;
-    final next = widget.profiles.where((p) => p.id == id).firstOrNull;
-    if (next == _profile) return;
+    final next = _profiles.where((p) => p.id == id).firstOrNull;
+    if (next == null || next == _profile) return;
     final confirm = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
@@ -885,16 +1013,16 @@ class _AiChatSheetState extends State<AiChatSheet> {
                 ]));
     if (confirm == true && mounted) {
       try {
-        await widget.workspace?.setActiveProfile(next?.id);
-        final preferred = next == null
-            ? null
-            : await widget.workspace?.preferredModel(next.id);
-        if (!mounted) return;
+        await widget.workspace?.setActiveProfile(next.id);
+        final preferred = await widget.workspace?.preferredModel(next.id);
+        if (!mounted || !_profiles.contains(next)) return;
         setState(() {
           _profile = next;
-          _selectedModel = next?.models.contains(preferred) == true
-              ? preferred!
-              : _settings.aiModel;
+          _needsProvider = false;
+          _error = null;
+          _effortConfirmed = null;
+          _selectedModel =
+              next.models.contains(preferred) ? preferred! : next.models.first;
         });
       } catch (_) {
         if (mounted) setState(() => _error = '服务商切换保存失败');
@@ -1126,9 +1254,11 @@ class _AiChatSheetState extends State<AiChatSheet> {
             ),
             PopupMenuButton<String>(
               tooltip: localized('服务商与预览'),
-              enabled: !_sending,
+              enabled: !_sending || widget.onClose != null,
               onSelected: (id) {
-                if (id == 'sessions') {
+                if (id == 'closePanel') {
+                  unawaited(_closePanel());
+                } else if (id == 'sessions') {
                   _pickSessions();
                 } else if (id == 'privacy') {
                   _privacy();
@@ -1141,17 +1271,26 @@ class _AiChatSheetState extends State<AiChatSheet> {
                 }
               },
               itemBuilder: (_) => [
-                if (widget.availableSessions != null)
+                if (!_sending) ...[
+                  if (widget.availableSessions != null)
+                    const PopupMenuItem(
+                      value: 'sessions',
+                      child: LText('选择终端'),
+                    ),
+                  const PopupMenuItem(value: 'privacy', child: LText('隐私与上下文')),
                   const PopupMenuItem(
-                    value: 'sessions',
-                    child: LText('选择终端'),
+                      value: 'analyze', child: LText('读取终端并分析')),
+                  const PopupMenuItem(
+                      value: 'preview', child: LText('预览 / 编辑发送内容')),
+                  for (final p in _profiles)
+                    PopupMenuItem(value: p.id, child: LText('服务商：${p.name}')),
+                ],
+                if (widget.onClose != null)
+                  const PopupMenuItem(
+                    key: ValueKey('ai-chat-close'),
+                    value: 'closePanel',
+                    child: LText('关闭 Catty'),
                   ),
-                const PopupMenuItem(value: 'privacy', child: LText('隐私与上下文')),
-                const PopupMenuItem(value: 'analyze', child: LText('读取终端并分析')),
-                const PopupMenuItem(
-                    value: 'preview', child: LText('预览 / 编辑发送内容')),
-                for (final p in widget.profiles)
-                  PopupMenuItem(value: p.id, child: LText('服务商：${p.name}')),
               ],
             ),
             IconButton(
@@ -1160,11 +1299,19 @@ class _AiChatSheetState extends State<AiChatSheet> {
               onPressed: _sending ? null : _newChat,
               icon: const Icon(Icons.add_comment_outlined),
             ),
-            IconButton(
-              tooltip: localized('关闭'),
-              onPressed: () => Navigator.pop(context),
-              icon: const Icon(Icons.close),
-            ),
+            if (widget.onMinimize != null)
+              IconButton(
+                key: const ValueKey('ai-chat-minimize'),
+                tooltip: localized('收起 Catty'),
+                onPressed: widget.onMinimize,
+                icon: const Icon(Icons.keyboard_arrow_down),
+              )
+            else
+              IconButton(
+                tooltip: localized('关闭'),
+                onPressed: () => Navigator.pop(context),
+                icon: const Icon(Icons.close),
+              ),
           ],
         ),
       );
@@ -1424,7 +1571,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
 
   Widget _buildModelSelector(BuildContext context) => PopupMenuButton<String>(
         key: const ValueKey('ai-chat-model-selector'),
-        enabled: !_sending,
+        enabled: !_sending && !_needsProvider,
         tooltip: _modelTooltip,
         onSelected: (model) => unawaited(_selectModel(model)),
         itemBuilder: (context) => [
@@ -1441,34 +1588,50 @@ class _AiChatSheetState extends State<AiChatSheet> {
         child: _selectorFace(
           context,
           icon: Icons.model_training_outlined,
-          label: _selectedModel,
+          label: _needsProvider ? localized('选择服务商') : _selectedModel,
         ),
       );
 
-  Widget _buildReasoningSelector(BuildContext context) =>
-      PopupMenuButton<String>(
-        key: const ValueKey('ai-chat-reasoning-selector'),
-        enabled: !_sending,
-        tooltip: localized('调整思考强度'),
-        onSelected: (effort) => unawaited(_selectReasoningEffort(effort)),
-        itemBuilder: (context) => [
-          for (final effort in supportedAiReasoningEfforts)
+  Widget _buildReasoningSelector(BuildContext context) {
+    final enabled = !_needsProvider && (_profile?.reasoning ?? true);
+    final astra = _selectedModel.toLowerCase().contains('gpt-6');
+    return PopupMenuButton<String>(
+      key: const ValueKey('ai-chat-reasoning-selector'),
+      enabled: enabled && !_sending,
+      tooltip: localized('调整思考强度'),
+      onSelected: (effort) => unawaited(_selectReasoningEffort(effort)),
+      itemBuilder: (context) => [
+        if (_effortConfirmed != null)
+          PopupMenuItem<String>(
+            enabled: false,
+            child: Text(localized(
+                _effortConfirmed! ? '上次请求的档位已获服务商确认' : '上次已发送该档位，服务商未回显')),
+          ),
+        for (final effort in supportedAiReasoningEfforts)
+          if (!astra ||
+              effort != 'minimal' ||
+              effort == _selectedReasoningEffort)
             PopupMenuItem(
               value: effort,
               child: _popupItem(
                 context,
-                _reasoningEffortLabel(effort),
+                localized(_reasoningEffortLabel(effort)),
                 selected: effort == _selectedReasoningEffort,
               ),
             ),
-        ],
-        child: _selectorFace(
-          context,
-          icon: Icons.psychology_outlined,
-          label: _reasoningEffortLabel(_selectedReasoningEffort),
-          fitLabel: true,
-        ),
-      );
+      ],
+      child: _selectorFace(
+        context,
+        icon: _effortConfirmed == true
+            ? Icons.verified_outlined
+            : Icons.psychology_outlined,
+        label: enabled
+            ? _reasoningEffortLabel(_selectedReasoningEffort)
+            : '思考：已关闭',
+        fitLabel: true,
+      ),
+    );
+  }
 
   Widget _selectorFace(
     BuildContext context, {
@@ -1537,6 +1700,9 @@ class _AiChatSheetState extends State<AiChatSheet> {
         'low' => '思考：低',
         'medium' => '思考：中',
         'high' => '思考：高',
+        'xhigh' => '思考：极高',
+        'max' => '思考：最高 (Max)',
+        'ultra' => '思考：Ultra',
         _ => '思考：模型默认',
       };
 }

@@ -11,6 +11,9 @@ const supportedAiReasoningEfforts = <String>[
   'low',
   'medium',
   'high',
+  'xhigh',
+  'max',
+  'ultra',
 ];
 const supportedCustomBackgroundAlignments = <String>{
   'topLeft',

@@ -30,6 +30,18 @@ class AiToolsUnsupported implements Exception {
 
 class AiCancellation {
   final _cancelled = Completer<void>();
+  bool? _effortConfirmed;
+
+  /// Null before a successful explicit-effort request. Every successful
+  /// turn in this operation must echo the selection to confirm it.
+  bool? get effortConfirmed => _effortConfirmed;
+
+  void _recordEffort(String? effort, bool echoed) {
+    if (effort != null && !isCancelled) {
+      _effortConfirmed = (_effortConfirmed ?? true) && echoed;
+    }
+  }
+
   bool get isCancelled => _cancelled.isCompleted;
   Future<void> get whenCancelled => _cancelled.future;
   void cancel() {
@@ -202,11 +214,8 @@ class AiService {
     final token = cancellation ?? AiCancellation();
     try {
       final content = await token.bind(_request(
-          Uri.parse('$endpoint/chat/completions'),
-          apiKey,
-          body,
-          token,
-          onProgress));
+          endpoint, apiKey, body, token, onProgress,
+          responses: _requiresResponses(body['reasoning_effort'])));
       token.check();
       if (content.trim().isEmpty) throw const FormatException('AI 返回了空回复');
       return _parseReply(content);
@@ -220,77 +229,133 @@ class AiService {
     }
   }
 
-  Future<String> _request(Uri uri, String key, Map<String, dynamic> body,
-      AiCancellation token, void Function(String)? onProgress,
-      [bool mayFallback = true]) async {
+  Future<http.StreamedResponse> _send(
+      Uri uri, String key, Map<String, dynamic> body, AiCancellation token) {
     token.check();
     final request =
         http.AbortableRequest('POST', uri, abortTrigger: token.whenCancelled)
           ..headers.addAll({
             if (key.trim().isNotEmpty) 'authorization': 'Bearer ${key.trim()}',
+            if (body.containsKey('multi_agent'))
+              'OpenAI-Beta': 'responses_multi_agent=v1',
             'content-type': 'application/json',
-            'accept': 'text/event-stream, application/json'
+            'accept': body['stream'] == true
+                ? 'text/event-stream, application/json'
+                : 'application/json',
           })
           ..body = jsonEncode(body);
-    final response = await _client.send(request).timeout(requestTimeout);
-    if (response.statusCode < 200 || response.statusCode >= 300) {
+    return _client.send(request).timeout(requestTimeout);
+  }
+
+  Future<String> _request(
+      String endpoint,
+      String key,
+      Map<String, dynamic> body,
+      AiCancellation token,
+      void Function(String)? onProgress,
+      {required bool responses}) async {
+    final effort = body['reasoning_effort'] as String?;
+    final uri = Uri.parse(
+        responses ? '$endpoint/responses' : '$endpoint/chat/completions');
+    final response =
+        await _send(uri, key, responses ? responsesRequest(body) : body, token);
+    final status = response.statusCode;
+    if (status < 200 || status >= 300) {
       final error =
           await response.stream.bytesToString().timeout(requestTimeout);
-      // Only retry an explicit parameter rejection, never auth/rate/transport
-      // failures, and never after receiving partial generated text.
-      final unsupported = RegExp(
-              r'unsupported|not supported|does not support|unknown parameter|unrecognized|not permitted|not allowed|不支持',
-              caseSensitive: false)
-          .hasMatch(error);
-      final rejected = ['response_format', 'reasoning_effort', 'stream']
-          .where((key) =>
-              unsupported &&
-              body.containsKey(key) &&
-              RegExp('\\b$key\\b').hasMatch(error))
-          .toList();
-      if (mayFallback &&
-          [400, 422].contains(response.statusCode) &&
-          rejected.isNotEmpty) {
-        final fallback = {...body};
-        for (final parameter in rejected) {
-          fallback.remove(parameter);
-        }
-        return _request(uri, key, fallback, token, onProgress, false);
+      if (!responses && effort != null && _tryResponses(status, error)) {
+        return _request(endpoint, key, body, token, onProgress,
+            responses: true);
       }
-      throw _failure(response.statusCode, error);
+      // JSON and streaming are optional. Never remove a selected effort.
+      if ([400, 422].contains(status) && _unsupportedPattern.hasMatch(error)) {
+        final fallback = {...body};
+        if (RegExp(r'\bstream\b').hasMatch(error)) fallback.remove('stream');
+        if (RegExp(r'\bresponse_format\b|\btext\.format\b').hasMatch(error)) {
+          fallback.remove('response_format');
+        }
+        if (fallback.length < body.length) {
+          return _request(endpoint, key, fallback, token, onProgress,
+              responses: responses);
+        }
+      }
+      throw _failure(status, error, effort: responses ? effort : null);
     }
     if (!(response.headers['content-type'] ?? '')
         .contains('text/event-stream')) {
       final raw = await response.stream.bytesToString().timeout(requestTimeout);
-      return _responseContent(jsonDecode(raw));
+      final message = _decodeReply(raw, effort, token, responses: responses);
+      return contentText(message['content']);
     }
+    return _streamContent(response, token, onProgress, responses, effort);
+  }
+
+  Future<String> _streamContent(
+      http.StreamedResponse response,
+      AiCancellation token,
+      void Function(String)? onProgress,
+      bool responses,
+      String? effort) async {
     final output = StringBuffer();
     final data = <String>[];
     var done = false;
+    var chatStopped = false;
+    var echoed = false;
+    void append(String text) {
+      output.write(text);
+      if (output.length > 200000) throw StateError('AI 回复过长，已停止');
+      onProgress?.call(_partialMessage(output.toString()));
+    }
+
     void event() {
       if (data.isEmpty) return;
       final raw = data.join('\n');
       data.clear();
       if (raw.trim() == '[DONE]') {
+        if (responses) throw StateError('AI 回复连接中断，请重试');
         done = true;
         return;
       }
       final decoded = jsonDecode(raw) as Map;
+      if (_checkEffort(decoded, effort)) echoed = true;
       if (decoded['error'] != null) throw StateError('AI 流式响应失败，请重试');
+      if (responses) {
+        final result = decoded['response'];
+        if (result case {'multi_agent': {'enabled': false}}
+            when effort == 'ultra') {
+          throw _ultraError();
+        }
+        switch (decoded['type']) {
+          case 'error' || 'response.failed' || 'response.incomplete':
+            throw StateError('AI 流式响应失败，请重试');
+          case 'response.output_text.delta':
+            // Only the completed output reliably identifies Ultra's root
+            // final answer. Never preview another agent's text.
+            if (effort != 'ultra') append(contentText(decoded['delta']));
+          case 'response.completed':
+            final reply = responsesReply(result, ultra: effort == 'ultra');
+            output.clear();
+            append(contentText(reply['content']));
+            done = true;
+        }
+        return;
+      }
+      // Some relays put the effort in a usage event after finish_reason.
+      // Inspect it without appending any more content to the answer.
+      if (chatStopped) return;
       final choices = decoded['choices'];
       if (choices is List && choices.isNotEmpty) {
         final choice = choices.first as Map;
         final delta = choice['delta'];
         if (delta is Map && delta['content'] != null) {
-          output.write(contentText(delta['content']));
-          if (output.length > 200000) throw StateError('AI 回复过长，已停止');
-          onProgress?.call(_partialMessage(output.toString()));
+          append(contentText(delta['content']));
         }
         if (choice['finish_reason'] != null) {
           if (choice['finish_reason'] != 'stop') {
             throw StateError('AI 回复未完整结束 (${choice['finish_reason']})，请重试');
           }
-          done = true;
+          chatStopped = true;
+          done = effort == null;
         }
       }
     }
@@ -308,15 +373,25 @@ class AiService {
       }
     }
     event();
-    if (!done) throw StateError('AI 回复连接中断，请重试');
-    return output.toString();
+    if (!done && !chatStopped) throw StateError('AI 回复连接中断，请重试');
+    final result = output.toString();
+    if (result.trim().isNotEmpty) token._recordEffort(effort, echoed);
+    return result;
   }
 
-  static StateError _failure(int status, String error) {
+  static StateError _failure(int status, String error, {String? effort}) {
     if (RegExp(r'context_length|maximum context|context window|too many tokens',
             caseSensitive: false)
         .hasMatch(error)) {
       return StateError('AI 上下文超出模型上限，请缩短终端上下文或开始新对话');
+    }
+    if (effort != null &&
+        ([404, 405, 501].contains(status) ||
+            _tryResponses(status, error) ||
+            ([400, 422].contains(status) &&
+                (effort == 'ultra' || _unsupportedPattern.hasMatch(error))))) {
+      if (effort == 'ultra') return _ultraError();
+      return StateError('当前模型或服务商不支持所选思考强度，请更换模型或选择模型默认 ($effort)');
     }
     final hint = switch (status) {
       401 || 403 => '请检查密钥与访问权限',
@@ -337,9 +412,75 @@ class AiService {
   static final _responsesHint =
       RegExp(r'/responses|responses api', caseSensitive: false);
 
-  /// Agent wire format that worked per endpoint and model, so later turns
-  /// skip the rejected Chat Completions attempt.
-  static final _agentWire = <String, _AgentWire>{};
+  static final _mentionsEffort =
+      RegExp(r'\breasoning(?:[. _-]effort)?\b|思考强度|推理强度', caseSensitive: false);
+
+  static bool _tryResponses(int status, String raw) =>
+      [400, 404, 422].contains(status) &&
+      (_mentionsEffort.hasMatch(raw) || _responsesHint.hasMatch(raw));
+
+  static bool _requiresResponses(String? effort) =>
+      effort == 'max' || effort == 'ultra';
+
+  static StateError _ultraError() =>
+      StateError('服务商未确认启用 Ultra 多智能体，请更换模型或服务商');
+
+  // Compatible providers don't always echo the effort. Only compare an
+  // actual echo, before exposing a suggestion or handing tools to the Agent.
+  static bool _checkEffort(Object? decoded, String? effort) {
+    if (effort == null || decoded is! Map) return false;
+    final expected = effort == 'ultra' ? 'max' : effort;
+    var echoed = false;
+    void inspect(Object? object) {
+      if (object is! Map) return;
+      final reasoning = object['reasoning'];
+      for (final actual in [
+        object['reasoning_effort'],
+        if (reasoning is Map) reasoning['effort'],
+      ]) {
+        if (actual == null) continue;
+        if (actual != expected) {
+          final safe =
+              supportedAiReasoningEfforts.contains(actual) || actual == 'none'
+                  ? actual
+                  : '?';
+          throw StateError('服务商返回的思考强度与所选档位不一致，已停止处理 ($expected → $safe)');
+        }
+        echoed = true;
+      }
+    }
+
+    inspect(decoded);
+    inspect(decoded['response']);
+    final choices = decoded['choices'];
+    if (choices is List && choices.isNotEmpty && choices.first is Map) {
+      final choice = choices.first as Map;
+      inspect(choice);
+      inspect(choice['message']);
+      inspect(choice['delta']);
+    }
+    return echoed;
+  }
+
+  static Map<String, dynamic> _decodeReply(
+      String raw, String? effort, AiCancellation token,
+      {required bool responses}) {
+    final decoded = jsonDecode(raw);
+    final echoed = _checkEffort(decoded, effort);
+    final reply = responses
+        ? responsesReply(decoded, ultra: effort == 'ultra')
+        : _chatMessage(decoded);
+    final calls = reply['tool_calls'];
+    if ((calls is List && calls.isNotEmpty) ||
+        contentText(reply['content']).trim().isNotEmpty) {
+      token._recordEffort(effort, echoed);
+    }
+    return reply;
+  }
+
+  // A legacy fallback learned for model default must never affect an
+  // explicit selection, even on another turn with the same model.
+  final _agentWire = <(String, Object?, String?), _AgentWire>{};
 
   /// One non-streaming completion with tool definitions (agent mode).
   /// Returns the first choice's message in Chat Completions shape, including
@@ -351,36 +492,28 @@ class AiService {
     required AiCancellation cancellation,
   }) async {
     final endpoint = settings.aiEndpoint.replaceFirst(RegExp(r'/$'), '');
-    final key = '$endpoint|${body['model']}';
-    if (_agentWire[key] == _AgentWire.responses) {
-      final reply = await _responsesCompletion(
-          endpoint: endpoint,
-          apiKey: apiKey,
-          body: body,
-          cancellation: cancellation);
-      if (reply != null) return reply;
-      _agentWire[key] = _AgentWire.chatWithoutReasoning;
-    }
+    final effort = body['reasoning_effort'] as String?;
+    final key = (endpoint, body['model'], effort);
+    final cached = _agentWire[key];
+    var wire = _requiresResponses(effort) ? _AgentWire.responses : cached;
     final uri = Uri.parse('$endpoint/chat/completions');
-    var payload = <String, dynamic>{
+    final payload = <String, dynamic>{
       ...body,
+      'messages': [
+        for (final message in (body['messages'] as List).whereType<Map>())
+          if (message.containsKey(_replayKey))
+            ({...message}..remove(_replayKey))
+          else
+            message,
+      ],
       'stream': false,
-      if (_agentWire[key] == _AgentWire.chatWithoutReasoning)
+      if (effort == null && cached == _AgentWire.chatWithoutReasoning)
         'reasoning_effort': 'none',
     };
-    for (var attempt = 0; attempt < 4; attempt++) {
-      final (status, raw) = await _postJson(uri, payload,
-          apiKey: apiKey, cancellation: cancellation);
-      if (status >= 200 && status < 300) {
-        return _chatMessage(jsonDecode(raw));
-      }
-      final unsupported = _unsupportedPattern.hasMatch(raw);
-      final mentionsTools =
-          RegExp(r'tool|function', caseSensitive: false).hasMatch(raw);
-      if ([400, 422].contains(status) &&
-          mentionsTools &&
-          _responsesHint.hasMatch(raw) &&
-          !_agentWire.containsKey(key)) {
+    // Chat can switch to Responses once. Only model default can then take
+    // the legacy fallback, which never runs after a successful completion.
+    while (true) {
+      if (wire == _AgentWire.responses) {
         final reply = await _responsesCompletion(
             endpoint: endpoint,
             apiKey: apiKey,
@@ -390,29 +523,45 @@ class AiService {
           _agentWire[key] = _AgentWire.responses;
           return reply;
         }
-        // No Responses API behind this endpoint: keep tools, drop reasoning.
-        _agentWire[key] = _AgentWire.chatWithoutReasoning;
-        payload = {...payload, 'reasoning_effort': 'none'};
+        wire = _AgentWire.chatWithoutReasoning;
+        _agentWire[key] = wire;
+        payload['reasoning_effort'] = 'none';
+      }
+      final (status, raw) = await _postJson(uri, payload,
+          apiKey: apiKey, cancellation: cancellation);
+      if (status >= 200 && status < 300) {
+        return _decodeReply(raw, effort, cancellation, responses: false);
+      }
+      final unsupported = _unsupportedPattern.hasMatch(raw);
+      final mentionsTools =
+          RegExp(r'tool|function', caseSensitive: false).hasMatch(raw);
+      if (wire == null &&
+          _tryResponses(status, raw) &&
+          (effort != null || (mentionsTools && _responsesHint.hasMatch(raw)))) {
+        wire = _AgentWire.responses;
         continue;
       }
-      if (attempt == 0 &&
+      if (effort == null &&
+          cached == _AgentWire.chatWithoutReasoning &&
           [400, 422].contains(status) &&
           unsupported &&
           payload.containsKey('reasoning_effort') &&
           RegExp(r'\breasoning_effort\b').hasMatch(raw)) {
-        payload = {...payload}..remove('reasoning_effort');
+        payload.remove('reasoning_effort');
         continue;
       }
-      if ([400, 404, 422].contains(status) && unsupported && mentionsTools) {
+      if ([400, 404, 422].contains(status) &&
+          unsupported &&
+          mentionsTools &&
+          !_mentionsEffort.hasMatch(raw)) {
         throw AiToolsUnsupported(_errorDetail(raw));
       }
       throw _failure(status, raw);
     }
-    throw const AiToolsUnsupported();
   }
 
   /// The same agent turn over the Responses API (`/responses`). Returns
-  /// null when the endpoint has no usable Responses API.
+  /// null only for legacy model-default requests without a Responses API.
   Future<Map<String, dynamic>?> _responsesCompletion({
     required String endpoint,
     required String apiKey,
@@ -425,16 +574,22 @@ class AiService {
       apiKey: apiKey,
       cancellation: cancellation,
     );
+    final effort = body['reasoning_effort'] as String?;
     if (status >= 200 && status < 300) {
       try {
-        return responsesReply(jsonDecode(raw));
+        return _decodeReply(raw, effort, cancellation, responses: true);
       } on FormatException {
+        if (effort != null) rethrow;
         return null;
       }
     }
-    if ([400, 404, 405, 422, 501].contains(status)) return null;
-    throw _failure(status, raw);
+    if (effort == null && [400, 404, 405, 422, 501].contains(status)) {
+      return null;
+    }
+    throw _failure(status, raw, effort: effort);
   }
+
+  static const _replayKey = '_responsesOutput';
 
   /// Converts a Chat Completions agent request into a Responses request.
   static Map<String, dynamic> responsesRequest(Map<String, dynamic> chat) {
@@ -452,6 +607,11 @@ class AiService {
             'output': text,
           });
         case 'assistant':
+          final replay = message[_replayKey];
+          if (replay is List) {
+            input.addAll(replay.cast<Map<String, dynamic>>());
+            continue;
+          }
           if (text.isNotEmpty) {
             input.add({'role': 'assistant', 'content': text});
           }
@@ -472,6 +632,7 @@ class AiService {
     }
     final tools = chat['tools'];
     final effort = chat['reasoning_effort'];
+    final ultra = effort == 'ultra';
     return {
       'model': chat['model'],
       if (instructions.isNotEmpty) 'instructions': instructions.join('\n\n'),
@@ -489,13 +650,19 @@ class AiService {
               },
         ],
       if (chat['tool_choice'] != null) 'tool_choice': chat['tool_choice'],
-      if (effort is String) 'reasoning': {'effort': effort},
+      if (effort is String) 'reasoning': {'effort': ultra ? 'max' : effort},
+      if (ultra)
+        'multi_agent': {'enabled': true, 'max_concurrent_subagents': 3},
+      if (chat['response_format'] != null)
+        'text': {'format': chat['response_format']},
+      if (chat['stream'] == true) 'stream': true,
       'store': false,
     };
   }
 
   /// Converts a Responses result into a Chat Completions assistant message.
-  static Map<String, dynamic> responsesReply(Object? decoded) {
+  static Map<String, dynamic> responsesReply(Object? decoded,
+      {bool ultra = false}) {
     if (decoded is Map) {
       _checkCompletion(decoded['status']);
       if (decoded['error'] != null) {
@@ -503,13 +670,30 @@ class AiService {
       }
     }
     final output = decoded is Map ? decoded['output'] : null;
-    if (output is! List) throw const FormatException('AI 没有返回有效回复');
+    if (ultra) {
+      final config = decoded is Map ? decoded['multi_agent'] : null;
+      final enabled = config is Map ? config['enabled'] : null;
+      if (enabled == false ||
+          output is! List ||
+          (enabled != true && !output.whereType<Map>().any(_hasAgent))) {
+        throw _ultraError();
+      }
+    }
+    if (output is! List || output.any((item) => item is! Map)) {
+      throw const FormatException('AI 没有返回有效回复');
+    }
     final text = StringBuffer();
     final calls = <Map<String, dynamic>>[];
     for (final item in output.whereType<Map>()) {
       _checkCompletion(item['status']);
       switch (item['type']) {
         case 'message':
+          if (ultra &&
+              (!_hasAgent(item) ||
+                  item['agent']['agent_name'] != '/root' ||
+                  item['phase'] != 'final_answer')) {
+            continue;
+          }
           final content = item['content'];
           if (content is String) text.write(content);
           if (content is List) {
@@ -530,11 +714,23 @@ class AiService {
           });
       }
     }
+    if (ultra && calls.isEmpty && text.isEmpty) throw _ultraError();
     return {
       'role': 'assistant',
       'content': text.isEmpty ? null : text.toString(),
-      if (calls.isNotEmpty) 'tool_calls': calls,
+      if (calls.isNotEmpty) ...{
+        'tool_calls': calls,
+        // This lives only in the in-flight agent messages. Replay every
+        // output item, including encrypted context and hosted agent actions.
+        _replayKey: output,
+      },
     };
+  }
+
+  static bool _hasAgent(Map item) {
+    final agent = item['agent'];
+    final name = agent is Map ? agent['agent_name'] : null;
+    return name is String && (name == '/root' || name.startsWith('/root/'));
   }
 
   Future<(int, String)> _postJson(
@@ -543,19 +739,9 @@ class AiService {
     required String apiKey,
     required AiCancellation cancellation,
   }) async {
-    cancellation.check();
-    final request = http.AbortableRequest('POST', uri,
-        abortTrigger: cancellation.whenCancelled)
-      ..headers.addAll({
-        if (apiKey.trim().isNotEmpty)
-          'authorization': 'Bearer ${apiKey.trim()}',
-        'content-type': 'application/json',
-        'accept': 'application/json',
-      })
-      ..body = jsonEncode(payload);
     try {
-      final response = await cancellation
-          .bind(_client.send(request).timeout(requestTimeout));
+      final response =
+          await cancellation.bind(_send(uri, apiKey, payload, cancellation));
       final raw = await cancellation
           .bind(response.stream.bytesToString().timeout(requestTimeout));
       cancellation.check();
@@ -655,16 +841,7 @@ class AiService {
     if (message is! Map) {
       throw const FormatException('AI 没有返回有效回复');
     }
-    return Map<String, dynamic>.from(message);
-  }
-
-  static String _responseContent(Object? body) {
-    final message = _chatMessage(body);
-    final content = contentText(message['content']);
-    if (content.trim().isEmpty) {
-      throw const FormatException('AI 返回了空回复');
-    }
-    return content;
+    return Map<String, dynamic>.from(message)..remove(_replayKey);
   }
 
   Future<AiSuggestion> suggestCommand({

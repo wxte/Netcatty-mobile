@@ -835,26 +835,30 @@ void main() {
     Future<AiChatMessage> runWith(
       AiAgent agent, {
       required String model,
+      String effort = 'high',
+      AiCancellation? token,
     }) =>
         agent.run(
           request: '看看负载',
           history: const [],
-          settings: const AppSettings(
+          settings: AppSettings(
             aiEndpoint: 'https://relay.test/v1/',
-            aiReasoningEffort: 'high',
+            aiReasoningEffort: effort,
           ),
           apiKey: 'key',
           model: model,
           hostSummary: 'SSH session demo',
-          cancellation: AiCancellation(),
+          cancellation: token ?? AiCancellation(),
         );
     AiAgent agentWith(
       Future<http.Response> Function(http.Request request) handler,
-      FakeRunner runner,
-    ) =>
+      FakeRunner runner, {
+      int maxCommands = 15,
+    }) =>
         AiAgent(
           service: AiService(client: MockClient(handler)),
           runner: runner,
+          maxCommands: maxCommands,
           mode: AiApprovalMode.readOnly,
           approve: (_) async => fail('approval was not expected'),
           onSteps: (_) {},
@@ -917,10 +921,12 @@ void main() {
           (last['tools'] as List).first, containsPair('name', 'run_command'));
       final input = (last['input'] as List).cast<Map>();
       expect(input.first, {'role': 'user', 'content': '看看负载'});
+      expect(input[1], {'type': 'reasoning', 'id': 'rs_1', 'summary': []});
       expect(
         input.where((item) => item['type'] == 'function_call').single,
         {
           'type': 'function_call',
+          'id': 'fc_1',
           'call_id': 'call_9',
           'name': 'run_command',
           'arguments': jsonEncode({'command': 'uptime'}),
@@ -931,7 +937,7 @@ void main() {
       expect(input.last['output'], contains('exit_code: 0'));
     });
 
-    test('keeps tools without reasoning when there is no Responses API',
+    test('model default can use legacy tools without affecting explicit effort',
         () async {
       final paths = <String>[];
       final bodies = <Map<String, dynamic>>[];
@@ -947,13 +953,261 @@ void main() {
             : errorResponse(400, gpt6Error);
       }, FakeRunner());
 
-      final reply = await runWith(agent, model: 'gpt-6-luna');
+      final reply = await runWith(agent,
+          model: 'gpt-6-luna', effort: defaultAiReasoningEffort);
 
       expect(reply.content, 'ok');
       expect(paths,
           ['/v1/chat/completions', '/v1/responses', '/v1/chat/completions']);
-      expect(bodies.first['reasoning_effort'], 'high');
+      expect(bodies.first.containsKey('reasoning_effort'), false);
+      expect(bodies.last['reasoning_effort'], 'none');
       expect(bodies.last['tools'], isNotEmpty);
+
+      await expectLater(
+          runWith(agent, model: 'gpt-6-luna'),
+          throwsA(isA<StateError>().having((e) => e.message, 'reason',
+              allOf(contains('思考强度'), contains('high')))));
+      expect(paths.skip(3), ['/v1/chat/completions', '/v1/responses']);
+      expect(bodies[3]['reasoning_effort'], 'high');
+      expect(bodies.last['reasoning'], {'effort': 'high'});
+    });
+
+    test('cached Responses rejection never drops a selected effort', () async {
+      final paths = <String>[];
+      final agent = agentWith((request) async {
+        paths.add(request.url.path);
+        final body = jsonDecode(request.body) as Map;
+        if (request.url.path.endsWith('/chat/completions')) {
+          expect(body['reasoning_effort'], 'xhigh');
+          return errorResponse(422, 'unknown parameter: reasoning_effort');
+        }
+        expect(body['reasoning'], {'effort': 'xhigh'});
+        if (paths.length == 2) {
+          return okJson({
+            'output': [
+              {'type': 'message', 'content': 'ok'}
+            ]
+          });
+        }
+        return errorResponse(400, 'tools unsupported with reasoning.effort');
+      }, FakeRunner());
+      Future<AiChatMessage> send() =>
+          runWith(agent, model: 'gpt-6.3-astra', effort: 'xhigh');
+      expect((await send()).content, 'ok');
+      await expectLater(
+          send(),
+          throwsA(isA<StateError>()
+              .having((e) => e.message, 'reason', contains('思考强度'))));
+      expect(paths, ['/v1/chat/completions', '/v1/responses', '/v1/responses']);
+    });
+
+    test('mismatched effort prevents tool execution on either API', () async {
+      for (final effort in ['high', 'max', 'ultra']) {
+        final runner = FakeRunner();
+        var requests = 0;
+        final agent = agentWith((request) async {
+          requests++;
+          if (effort == 'high') {
+            expect(request.url.path, '/v1/chat/completions');
+            return okJson({
+              'reasoning_effort': 'low',
+              'choices': [
+                {
+                  'message': {
+                    'tool_calls': [
+                      toolCall('c', 'run_command', {'command': 'uptime'})
+                    ]
+                  }
+                }
+              ]
+            });
+          }
+          expect(request.url.path, '/v1/responses');
+          expect((jsonDecode(request.body) as Map)['reasoning'],
+              {'effort': 'max'});
+          return okJson({
+            'reasoning': {'effort': 'low'},
+            'output': [
+              {
+                'type': 'function_call',
+                'agent': {'agent_name': '/root'},
+                'call_id': 'c',
+                'name': 'run_command',
+                'arguments': jsonEncode({'command': 'uptime'}),
+              },
+            ],
+          });
+        }, runner);
+        await expectLater(
+          runWith(agent, model: 'gpt-6.3-astra', effort: effort),
+          throwsA(isA<StateError>()
+              .having((e) => e.message, 'reason', contains('不一致'))),
+        );
+        expect(requests, 1);
+        expect(runner.commands, isEmpty);
+      }
+    });
+
+    test('confirmation requires an effort echo in every agent turn', () async {
+      for (final missing in [0, 1, 2]) {
+        final token = AiCancellation();
+        var requests = 0;
+        final agent = agentWith((request) async {
+          requests++;
+          return okJson({
+            if (requests != missing) 'reasoning_effort': 'high',
+            'choices': [
+              {
+                'message': requests == 1
+                    ? {
+                        'tool_calls': [toolCall('a', 'read_terminal', {})]
+                      }
+                    : {'content': 'ok'}
+              }
+            ],
+          });
+        }, FakeRunner());
+        await runWith(agent, model: 'gpt-6.3-astra', token: token);
+        expect(requests, 2);
+        expect(token.effortConfirmed, missing == 0);
+      }
+    });
+
+    test('Ultra rejects an over-budget batch before the first command',
+        () async {
+      final runner = FakeRunner();
+      final agent = agentWith(
+          (request) async => okJson({
+                'output': [
+                  for (final name in ['/root', '/root/check'])
+                    {
+                      'type': 'function_call',
+                      'agent': {'agent_name': name},
+                      'call_id': name,
+                      'name': 'run_command',
+                      'arguments': jsonEncode({'command': 'uptime'}),
+                    },
+                ]
+              }),
+          runner,
+          maxCommands: 1);
+      await expectLater(
+        runWith(agent, model: 'gpt-6.3-astra', effort: 'ultra'),
+        throwsA(isA<StateError>()
+            .having((e) => e.message, 'reason', contains('额度'))),
+      );
+      expect(runner.commands, isEmpty);
+    });
+
+    test('Ultra replays all hosted items and runs only function calls',
+        () async {
+      final runner = FakeRunner();
+      const root = {'agent_name': '/root'};
+      const child = {'agent_name': '/root/check'};
+      final output = [
+        {'type': 'reasoning', 'encrypted_content': 'opaque', 'agent': root},
+        {'type': 'multi_agent_call', 'action': 'spawn_agent', 'agent': root},
+        {'type': 'multi_agent_call_output', 'agent': root},
+        {'type': 'agent_message', 'agent': child, 'content': []},
+        {
+          'type': 'message',
+          'phase': 'commentary',
+          'agent': root,
+          'content': 'checking'
+        },
+        {
+          'type': 'function_call',
+          'agent': child,
+          'call_id': 'c1',
+          'name': 'run_command',
+          'arguments': jsonEncode({'command': 'uptime'}),
+        },
+      ];
+      var requests = 0;
+      final agent = agentWith((request) async {
+        expect(request.url.path, '/v1/responses');
+        expect(request.headers['OpenAI-Beta'], 'responses_multi_agent=v1');
+        final body = jsonDecode(request.body) as Map;
+        expect(body['store'], false);
+        expect(body['reasoning'], {'effort': 'max'});
+        expect(body['multi_agent'],
+            {'enabled': true, 'max_concurrent_subagents': 3});
+        expect(body.containsKey('reasoning_effort'), false);
+        expect(body['tools'], isNotEmpty);
+        if (++requests == 1) {
+          return okJson({
+            'output': output,
+            'reasoning': {'effort': 'max'}
+          });
+        }
+        final input = body['input'] as List;
+        expect(input.sublist(1, input.length - 1), output);
+        expect(input.last['type'], 'function_call_output');
+        expect(input.last['call_id'], 'c1');
+        expect(input.last['output'], contains('output of uptime'));
+        return okJson({
+          'multi_agent': {'enabled': true},
+          'reasoning': {'effort': 'max'},
+          'output': [
+            {
+              'type': 'message',
+              'phase': 'final_answer',
+              'agent': child,
+              'content': 'child reply'
+            },
+            {
+              'type': 'message',
+              'phase': 'commentary',
+              'agent': root,
+              'content': 'finishing'
+            },
+            {
+              'type': 'message',
+              'phase': 'final_answer',
+              'agent': root,
+              'content': 'done'
+            },
+          ]
+        });
+      }, runner);
+      final token = AiCancellation();
+      final reply = await runWith(agent,
+          model: 'gpt-6.3-astra', effort: 'ultra', token: token);
+      expect(token.effortConfirmed, true);
+      expect(requests, 2);
+      expect(runner.commands, ['uptime']);
+      expect(reply.content, 'done');
+      expect(jsonEncode(reply.toApiMessage()), isNot(contains('opaque')));
+    });
+
+    test('Ultra fails closed on unconfirmed or disabled multi-agent tools',
+        () async {
+      for (final disabled in [true, false]) {
+        final runner = FakeRunner();
+        var requests = 0;
+        final agent = agentWith((request) async {
+          requests++;
+          return okJson({
+            if (disabled) 'multi_agent': {'enabled': false},
+            'output': [
+              {
+                'type': 'function_call',
+                if (disabled) 'agent': {'agent_name': '/root'},
+                'call_id': 'c1',
+                'name': 'run_command',
+                'arguments': jsonEncode({'command': 'uptime'}),
+              },
+            ],
+          });
+        }, runner);
+        await expectLater(
+          runWith(agent, model: 'gpt-6.3-astra', effort: 'ultra'),
+          throwsA(isA<StateError>()
+              .having((e) => e.message, 'reason', contains('Ultra'))),
+        );
+        expect(requests, 1);
+        expect(runner.commands, isEmpty);
+      }
     });
 
     test('steps survive in saved conversations and later turns', () {

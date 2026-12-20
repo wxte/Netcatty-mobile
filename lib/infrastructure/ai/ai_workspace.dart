@@ -156,8 +156,16 @@ class AiWorkspace {
 
   Future<void> acknowledgeRisk() => _save('riskAcknowledged', 'true');
 
-  Future<void> saveProfiles(List<AiProviderProfile> profiles) =>
-      _save('profiles', jsonEncode(profiles.map((p) => p.toJson()).toList()));
+  final _profileChanges =
+      StreamController<List<AiProviderProfile>>.broadcast(sync: true);
+  Stream<List<AiProviderProfile>> get profileChanges => _profileChanges.stream;
+  Future<void> saveProfiles(List<AiProviderProfile> profiles) async {
+    final snapshot = List<AiProviderProfile>.unmodifiable(profiles);
+    await _save(
+        'profiles', jsonEncode(snapshot.map((p) => p.toJson()).toList()));
+    _profileChanges.add(snapshot);
+  }
+
   Future<String?> activeProfile() async {
     await _pending;
     return read('activeProfile');

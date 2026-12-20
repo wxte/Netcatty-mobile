@@ -417,6 +417,17 @@ class AiAgent {
           mode == AiApprovalMode.suggest) {
         return _finish(AiService.contentText(reply['content']), commandLimit);
       }
+      // Calls from all agents share the original request budget. Do not
+      // execute a partial batch when the remaining budget is insufficient.
+      if (supportsReasoning && settings.aiReasoningEffort == 'ultra') {
+        final requested = calls.whereType<Map>().where((call) {
+          final tool = call['function'];
+          return tool is Map && tool['name'] == 'run_command';
+        }).length;
+        if (requested > maxCommands - commands) {
+          throw StateError('本轮命令数量超过剩余额度，已停止本批操作');
+        }
+      }
       // Echo the assistant turn as received (some providers require their
       // reasoning fields back alongside the tool calls).
       messages.add({...reply, 'role': 'assistant'});
