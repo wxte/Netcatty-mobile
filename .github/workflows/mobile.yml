@@ -88,9 +88,9 @@ jobs:
           retention-days: 30
 
   ios:
-    # macos-latest is macOS 26 with a newer Xcode / iOS SDK, closer to the
-    # iOS 27 devices this fork targets, and has more runner capacity.
-    runs-on: macos-latest
+    # Use the macOS 26 Intel pool first. A job rerun can use the ARM pool
+    # if the first pool is at capacity. Both build for physical iOS devices.
+    runs-on: ${{ github.run_attempt == '1' && 'macos-26-intel' || 'macos-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
