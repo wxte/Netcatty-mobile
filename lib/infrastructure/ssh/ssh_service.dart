@@ -112,8 +112,9 @@ class ActiveTerminalSession {
 
   SSHClient? get sshClient => sshClients.isEmpty ? null : sshClients.last;
   bool get isSsh => sshClient != null;
+  Future<void>? _telnetDone;
   Future<void> get done =>
-      sshSession?.done ?? telnetSocket?.done ?? Future.value();
+      sshSession?.done ?? _telnetDone ?? telnetSocket?.done ?? Future.value();
 
   Future<void> ping({Duration timeout = const Duration(seconds: 8)}) async {
     if (!connected) throw StateError('SSH session is disconnected');
@@ -147,8 +148,14 @@ class ActiveTerminalSession {
     for (final client in sshClients.reversed) {
       client.close();
     }
-    await telnetSocket?.close();
-    input.dispose();
+    try {
+      await telnetSocket?.close();
+    } on SocketException {
+      // The peer can disappear while the last bytes are being flushed.
+    } finally {
+      telnetSocket?.destroy();
+      input.dispose();
+    }
   }
 }
 
@@ -222,26 +229,39 @@ class SshService {
                   current,
                   proxyProfiles,
                   timeout: _connectTimeout(current),
+                  reconnect: terminal != null,
                 ),
                 onCancelled: (socket) => socket.destroy(),
               );
           transport = activeTransport;
           pending.transport = activeTransport;
           pending.throwIfCancelled();
+          final authWait = terminal == null
+              ? null
+              : ReconnectAuthWait(_authTimeout(current));
           final client = _createClient(
             activeTransport,
             current,
             identities[index],
             verifyHostKey,
             keyboardInteractive,
+            authWait,
           );
           clients.add(client);
           pending.clients.add(client);
           pending.throwIfCancelled();
+          // Give every hop a fresh timeout, excluding interactive prompts.
+          if (authWait != null) {
+            await authWait.wait(pending.waitFor(client.authenticated));
+          }
           if (index < route.length - 1) {
             final next = route[index + 1];
+            final forward =
+                client.forwardLocal(bareHostname(next.hostname), next.port);
             transport = await pending.waitFor<SSHForwardChannel>(
-              client.forwardLocal(bareHostname(next.hostname), next.port),
+              terminal == null
+                  ? forward
+                  : forward.timeout(_connectTimeout(next)),
               onCancelled: (socket) => socket.destroy(),
             );
             pending.transport = transport;
@@ -249,46 +269,23 @@ class SshService {
         }
 
         final client = clients.last;
+        final pty = terminalPty(terminal);
+        final shell = client.shell(pty: pty, environment: _environment(host));
         final session = await pending.waitFor(
-          client.shell(
-            pty: const SSHPtyConfig(
-                type: 'xterm-256color', width: 80, height: 24),
-            environment: _environment(host),
-          ),
+          terminal == null ? shell : shell.timeout(_authTimeout(host)),
           onCancelled: (value) => value.close(),
         );
-        final output = terminal ?? Terminal(maxLines: 10000);
-        final input = TerminalInputController();
-        final sink = bindTerminalOutput(
-          input,
-          (value) => session.write(Uint8List.fromList(utf8.encode(value))),
-        );
-        output.onOutput = sink.write;
-        output.onResize = (width, height, pixelWidth, pixelHeight) {
-          session.resizeTerminal(width, height, pixelWidth, pixelHeight);
-        };
-        // Decode as a stream: a multi-byte character (CJK text, emoji, box
-        // drawing) split across two SSH packets used to render as U+FFFD.
-        const Utf8Decoder(allowMalformed: true)
-            .bind(session.stdout)
-            .listen(output.write);
-        const Utf8Decoder(allowMalformed: true)
-            .bind(session.stderr)
-            .listen(output.write);
-        final startup = host.startupCommand;
-        if (startup != null && startup.isNotEmpty) {
-          session.write(Uint8List.fromList(utf8.encode('$startup\n')));
-        }
-        return ActiveTerminalSession(
+        final connection = ActiveTerminalSession(
           id: sessionId,
           host: host,
-          terminal: output,
+          terminal: terminal ?? Terminal(maxLines: 10000),
           verifyHostKey: verifyHostKey,
           keyboardInteractive: keyboardInteractive,
-          input: input,
           sshClients: clients,
           sshSession: session,
         );
+        bindSshTerminal(connection, pty: pty, reconnect: terminal != null);
+        return connection;
       } catch (_) {
         for (final client in clients.reversed) {
           client.close();
@@ -308,6 +305,7 @@ class SshService {
     List<SSHKeyPair>? identities,
     HostKeyVerifier verifyHostKey,
     KeyboardInteractiveHandler? keyboardInteractive,
+    ReconnectAuthWait? authWait,
   ) {
     return SSHClient(
       socket,
@@ -320,13 +318,15 @@ class SshService {
               : () => host.password,
       onUserInfoRequest: (request) async {
         if (keyboardInteractive != null) {
-          return keyboardInteractive(
-            request.name,
-            request.instruction,
-            request.prompts
-                .map((prompt) => (text: prompt.promptText, echo: prompt.echo))
-                .toList(),
-          );
+          Future<List<String>?> prompt() => keyboardInteractive(
+                request.name,
+                request.instruction,
+                request.prompts
+                    .map((prompt) =>
+                        (text: prompt.promptText, echo: prompt.echo))
+                    .toList(),
+              );
+          return authWait?.prompt(prompt) ?? prompt();
         }
         return request.prompts
             .map((prompt) => prompt.echo ? '' : (host.password ?? ''))
@@ -335,15 +335,15 @@ class SshService {
       keepAliveInterval: Duration(
         seconds: (host.data['keepaliveInterval'] as num?)?.toInt() ?? 10,
       ),
-      authTimeout: Duration(
-        seconds:
-            (host.data['sshAuthReadyTimeoutSeconds'] as num?)?.toInt() ?? 30,
-      ),
-      onVerifyHostKey: (type, fingerprint) => verifyHostKey(
-        host,
-        type,
-        utf8.decode(fingerprint),
-      ),
+      authTimeout: authWait == null ? _authTimeout(host) : null,
+      onVerifyHostKey: (type, fingerprint) {
+        Future<bool> prompt() => verifyHostKey(
+              host,
+              type,
+              utf8.decode(fingerprint),
+            );
+        return authWait?.prompt(prompt) ?? prompt();
+      },
     );
   }
 
@@ -369,6 +369,11 @@ class SshService {
   Duration _connectTimeout(HostProfile host) => Duration(
         seconds:
             (host.data['sshTcpConnectTimeoutSeconds'] as num?)?.toInt() ?? 15,
+      );
+
+  Duration _authTimeout(HostProfile host) => Duration(
+        seconds:
+            (host.data['sshAuthReadyTimeoutSeconds'] as num?)?.toInt() ?? 30,
       );
 
   Map<String, String> _environment(HostProfile host) {
@@ -400,6 +405,7 @@ class SshService {
     HostProfile host,
     List<ProxyProfile> profiles, {
     required Duration timeout,
+    required bool reconnect,
   }) async {
     final proxy = _effectiveProxy(host, profiles);
     if (proxy == null || proxy.host.isEmpty || proxy.port <= 0) {
@@ -416,12 +422,11 @@ class SshService {
     );
     final cursor = _SocketCursor(socket);
     try {
-      switch (proxy.type) {
-        case ProxyType.http:
-          await _connectHttpProxy(socket, cursor, proxy, host);
-        case ProxyType.socks5:
-          await _connectSocksProxy(socket, cursor, proxy, host);
-      }
+      final handshake = switch (proxy.type) {
+        ProxyType.http => _connectHttpProxy(socket, cursor, proxy, host),
+        ProxyType.socks5 => _connectSocksProxy(socket, cursor, proxy, host),
+      };
+      await (reconnect ? handshake.timeout(timeout) : handshake);
       return _ProxySshSocket(socket, cursor);
     } catch (_) {
       socket.destroy();
@@ -520,33 +525,137 @@ class SshService {
     );
     pending.telnetSocket = socket;
     pending.throwIfCancelled();
-    final terminal = existingTerminal ?? Terminal(maxLines: 10000);
-    final input = TerminalInputController();
-    final sink = bindTerminalOutput(
-      input,
-      (value) => socket.add(utf8.encode(value)),
-    );
-    terminal.onOutput = sink.write;
-    final telnet = TelnetStreamFilter();
-    final text = const Utf8Decoder(allowMalformed: true)
-        .startChunkedConversion(_TextCallbackSink(terminal.write));
-    socket.listen(
-      (bytes) {
-        final visible = telnet.process(bytes, socket.add);
-        if (visible.isNotEmpty) text.add(visible);
-      },
-      onDone: text.close,
-    );
-    return ActiveTerminalSession(
+    final connection = ActiveTerminalSession(
       id: sessionId,
       host: host,
-      terminal: terminal,
+      terminal: existingTerminal ?? Terminal(maxLines: 10000),
       verifyHostKey: verifyHostKey,
       keyboardInteractive: keyboardInteractive,
-      input: input,
       telnetSocket: socket,
     );
+    bindTelnetTerminal(connection);
+    return connection;
   }
+}
+
+/// A rebooting host can accept TCP without ever sending its SSH banner.
+/// The SSH library's authTimeout starts after key exchange and keeps ticking
+/// through MFA prompts. During reconnect, bound just the network waits.
+class ReconnectAuthWait {
+  ReconnectAuthWait(this.timeout);
+  final Duration timeout;
+  final _expired = Completer<void>();
+  Timer? _timer;
+
+  void _arm() {
+    _timer?.cancel();
+    _timer = Timer(timeout, () {
+      _expired
+          .completeError(TimeoutException('SSH handshake timed out', timeout));
+    });
+  }
+
+  Future<void> wait(Future<void> authenticated) async {
+    _arm();
+    try {
+      await Future.any([authenticated, _expired.future]);
+    } finally {
+      _timer?.cancel();
+      _timer = null;
+    }
+  }
+
+  Future<T> prompt<T>(Future<T> Function() ask) async {
+    _timer?.cancel();
+    try {
+      return await ask();
+    } finally {
+      if (_timer != null) _arm();
+    }
+  }
+}
+
+/// A restored pane may not resize again until the keyboard or device moves.
+SSHPtyConfig terminalPty(Terminal? terminal) => SSHPtyConfig(
+      width: terminal?.viewWidth ?? 80,
+      height: terminal?.viewHeight ?? 24,
+    );
+
+void bindSshTerminal(ActiveTerminalSession connection,
+    {required SSHPtyConfig pty, required bool reconnect}) {
+  final session = connection.sshSession!;
+  final terminal = connection.terminal;
+  // The keyboard may have moved while the server was opening the shell.
+  if (terminal.viewWidth != pty.width || terminal.viewHeight != pty.height) {
+    session.resizeTerminal(terminal.viewWidth, terminal.viewHeight);
+  }
+  // Never repeat user-configured startup commands on automatic retries.
+  // A managed tab must reattach to its container, log or tmux session.
+  final host = connection.host;
+  final startup = host.startupCommand;
+  if ((!reconnect || host.data['_ephemeralTerminal'] == true) &&
+      startup != null &&
+      startup.isNotEmpty) {
+    session.write(utf8.encode('$startup\n'));
+  }
+  final sink = bindTerminalOutput(connection.input, (value) {
+    if (connection.connected) session.write(utf8.encode(value));
+  });
+  terminal.onOutput = sink.write;
+  terminal.onResize = (width, height, pixelWidth, pixelHeight) {
+    if (connection.connected) {
+      session.resizeTerminal(width, height, pixelWidth, pixelHeight);
+    }
+  };
+  // SSHSession.done can fire before stdout and stderr have fully drained.
+  // Do not write late packets into a pane now shared with a new connection.
+  for (final stream in [session.stdout, session.stderr]) {
+    const Utf8Decoder(allowMalformed: true).bind(stream).listen(
+      (text) {
+        if (connection.connected) terminal.write(text);
+      },
+      onError: (Object _) => session.close(),
+      cancelOnError: true,
+    );
+  }
+}
+
+void bindTelnetTerminal(ActiveTerminalSession connection) {
+  final socket = connection.telnetSocket!;
+  final terminal = connection.terminal;
+  final ended = Completer<void>();
+  final sink = bindTerminalOutput(connection.input, (value) {
+    if (connection.connected && !ended.isCompleted) {
+      socket.add(utf8.encode(value));
+    }
+  });
+  terminal.onOutput = sink.write;
+  final telnet = TelnetStreamFilter();
+  final text = const Utf8Decoder(allowMalformed: true)
+      .startChunkedConversion(_TextCallbackSink((data) {
+    if (connection.connected) terminal.write(data);
+  }));
+  void finish() {
+    if (ended.isCompleted) return;
+    text.close();
+    ended.complete();
+  }
+
+  // Socket.done is only the write half. A server can send EOF while that
+  // half is still open. Tear down once, after the read callback returns.
+  connection._telnetDone = ended.future.whenComplete(socket.destroy);
+  unawaited(
+      socket.done.then<void>((_) => finish(), onError: (Object _) => finish()));
+  socket.listen(
+    (bytes) {
+      if (!connection.connected || ended.isCompleted) return;
+      final visible = telnet.process(bytes, socket.add);
+      if (visible.isNotEmpty) text.add(visible);
+    },
+    onDone: finish,
+    onError: (Object _) => finish(),
+    cancelOnError: true,
+  );
 }
 
 /// Strips the square brackets users often type around IPv6 literals

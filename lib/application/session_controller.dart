@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 
@@ -7,6 +8,7 @@ import '../domain/models/host.dart';
 import '../infrastructure/ssh/ssh_service.dart';
 import '../infrastructure/ssh/server_monitor_service.dart';
 import '../infrastructure/ssh/shell_command_capture.dart';
+import '../presentation/localization/localized_widgets.dart' show localized;
 import 'vault_controller.dart';
 
 enum PendingConnectionPhase { connecting, failed }
@@ -39,6 +41,7 @@ class PendingTerminalConnection {
 class SessionState {
   const SessionState({
     this.sessions = const [],
+    this.reconnectingIds = const {},
     this.activeIndex = 0,
     this.pendingConnections = const [],
     this.activePendingId,
@@ -48,6 +51,7 @@ class SessionState {
   static const _notProvided = Object();
 
   final List<ActiveTerminalSession> sessions;
+  final Set<String> reconnectingIds;
   final int activeIndex;
   final List<PendingTerminalConnection> pendingConnections;
   final String? activePendingId;
@@ -72,6 +76,7 @@ class SessionState {
 
   SessionState copyWith({
     List<ActiveTerminalSession>? sessions,
+    Set<String>? reconnectingIds,
     int? activeIndex,
     List<PendingTerminalConnection>? pendingConnections,
     Object? activePendingId = _notProvided,
@@ -79,6 +84,7 @@ class SessionState {
   }) =>
       SessionState(
         sessions: sessions ?? this.sessions,
+        reconnectingIds: reconnectingIds ?? this.reconnectingIds,
         activeIndex: activeIndex ?? this.activeIndex,
         pendingConnections: pendingConnections ?? this.pendingConnections,
         activePendingId: identical(activePendingId, _notProvided)
@@ -99,6 +105,12 @@ final sessionControllerProvider =
   ),
 );
 
+class _Recovery {
+  int attempt = 0;
+  Timer? timer;
+  bool paused = false;
+}
+
 class SessionController extends StateNotifier<SessionState> {
   SessionController(this.service, this.vaultController, this.ref)
       : super(const SessionState());
@@ -106,12 +118,10 @@ class SessionController extends StateNotifier<SessionState> {
   final SshService service;
   final VaultController vaultController;
   final Ref ref;
-  bool _reconnecting = false;
   bool _backgrounded = false;
-  bool _backgroundMaintenanceRunning = false;
-  Timer? _backgroundMaintenanceTimer;
-  DateTime? _nextBackgroundReconnect;
-  int _backgroundReconnectAttempt = 0;
+  Timer? _healthTimer;
+  final _probing = <ActiveTerminalSession>{};
+  final _recoveries = Map<ActiveTerminalSession, _Recovery>.identity();
   final _cancelledConnectionIds = <String>{};
   final _lastCommands = <String, String>{};
 
@@ -122,8 +132,7 @@ class SessionController extends StateNotifier<SessionState> {
   /// reconnects of the same tab).
   String? lastCommandFor(String sessionId) => _lastCommands[sessionId];
 
-  static const _backgroundMaintenanceInterval = Duration(seconds: 8);
-  static const _backgroundReconnectDelays = <Duration>[
+  static const _reconnectDelays = <Duration>[
     Duration(seconds: 1),
     Duration(seconds: 2),
     Duration(seconds: 5),
@@ -180,7 +189,7 @@ class SessionController extends StateNotifier<SessionState> {
         error: null,
       );
       _watchSession(session);
-      _ensureBackgroundMaintenance();
+      _ensureHealthChecks();
       if (connectionHost.data['_ephemeralTerminal'] == true) {
         session.systemInfo = connectionHost.systemInfo;
       } else {
@@ -242,51 +251,90 @@ class SessionController extends StateNotifier<SessionState> {
     return state.sessions.indexWhere((session) => identical(session, old));
   }
 
+  /// A reconnect belongs to one tab and one disconnected transport. A slow
+  /// host must not delay recovery of the other selected terminals.
   Future<void> reconnectDisconnected() async {
-    if (_reconnecting ||
-        state.pendingConnections.any(
-          (value) => value.phase == PendingConnectionPhase.connecting,
-        )) {
+    if (!mounted) return;
+    await Future.wait([
+      for (final session in [...state.sessions])
+        if (!session.connected) _reconnect(session),
+    ]);
+  }
+
+  Future<void> retry(ActiveTerminalSession session) =>
+      _reconnect(session, manual: true);
+
+  void _scheduleRetry(ActiveTerminalSession old, _Recovery recovery) {
+    if (_reconnectIndex(old) < 0 || recovery.paused) return;
+    recovery.timer?.cancel();
+    final delay = _reconnectDelays[
+        recovery.attempt.clamp(0, _reconnectDelays.length - 1)];
+    recovery.timer = Timer(delay, () => unawaited(_reconnect(old)));
+  }
+
+  bool _needsAttention(Object error) =>
+      error is ConnectionCancelledException ||
+      error is SshKeyException ||
+      error is SSHAuthFailError ||
+      error is SSHHostkeyError ||
+      error is SSHKeyDecodeError ||
+      (error is SSHAuthAbortError && error.reason is SSHHostkeyError);
+
+  void _notice(ActiveTerminalSession session, String message,
+      {int color = 33}) {
+    final text = localized(message);
+    session.terminal.write('\r\n\x1b[${color}m$text\x1b[0m\r\n');
+  }
+
+  Future<void> _reconnect(ActiveTerminalSession old,
+      {bool manual = false}) async {
+    if (_reconnectIndex(old) < 0 || state.reconnectingIds.contains(old.id)) {
       return;
     }
-    _reconnecting = true;
+    final recovery = _recoveries.putIfAbsent(old, _Recovery.new);
+    if (recovery.paused && !manual) return;
+    recovery.paused = false;
+    recovery.timer?.cancel();
+    recovery.timer = null;
+    state = state.copyWith(reconnectingIds: {...state.reconnectingIds, old.id});
+    Set<String> finished() => {...state.reconnectingIds}..remove(old.id);
     try {
-      for (final old in [...state.sessions]) {
-        if (_reconnectIndex(old) < 0) continue;
-        try {
-          final vault = await vaultController.ready();
-          if (_reconnectIndex(old) < 0) continue;
-          old.terminal.write('\r\n\x1b[33m正在恢复连接…\x1b[0m\r\n');
-          final replacement = await service.connect(
-            sessionId: old.id,
-            host: old.host,
-            hosts: vault.hosts,
-            keys: vault.keys,
-            proxyProfiles: vault.proxyProfiles,
-            verifyHostKey: old.verifyHostKey,
-            keyboardInteractive: old.keyboardInteractive,
-            terminal: old.terminal,
-          );
-          // Tabs can close or move while the transport is opening.
-          final current = _reconnectIndex(old);
-          if (current < 0) {
-            await replacement.close();
-            continue;
-          }
-          final sessions = [...state.sessions]..[current] = replacement;
-          state = state.copyWith(sessions: sessions, error: null);
-          _watchSession(replacement);
-          _backgroundReconnectAttempt = 0;
-          _nextBackgroundReconnect = null;
-          unawaited(_detectSystem(replacement, old.host));
-        } catch (error) {
-          if (_reconnectIndex(old) < 0) continue;
-          old.terminal.write('\r\n\x1b[31m恢复连接失败：$error\x1b[0m\r\n');
-          state = state.copyWith(error: error);
-        }
+      final vault = await vaultController.ready();
+      if (_reconnectIndex(old) < 0) return;
+      final replacement = await service.connect(
+        sessionId: old.id,
+        host: old.host,
+        hosts: vault.hosts,
+        keys: vault.keys,
+        proxyProfiles: vault.proxyProfiles,
+        verifyHostKey: old.verifyHostKey,
+        keyboardInteractive: old.keyboardInteractive,
+        terminal: old.terminal,
+      );
+      // Tabs can close or move while the transport is opening.
+      final current = _reconnectIndex(old);
+      if (current < 0) {
+        await replacement.close();
+        return;
       }
-    } finally {
-      _reconnecting = false;
+      _recoveries.remove(old);
+      final sessions = [...state.sessions]..[current] = replacement;
+      _watchSession(replacement);
+      state = state.copyWith(
+          sessions: sessions, reconnectingIds: finished(), error: null);
+      if (!identical(replacement.input, old.input)) old.input.dispose();
+      unawaited(_detectSystem(replacement, old.host));
+    } catch (error) {
+      if (_reconnectIndex(old) < 0) return;
+      recovery.attempt++;
+      recovery.paused = _needsAttention(error);
+      if (recovery.paused) {
+        _notice(old, '重连已暂停，请检查认证或服务器指纹，按回车重试。', color: 31);
+      } else if (recovery.attempt == 1 || manual) {
+        _notice(old, '暂时无法连接，将继续自动重试。');
+      }
+      state = state.copyWith(reconnectingIds: finished(), error: error);
+      _scheduleRetry(old, recovery);
     }
   }
 
@@ -294,11 +342,14 @@ class SessionController extends StateNotifier<SessionState> {
     _captureCommands(session);
     if (session.isSsh) {
       session.monitor ??= SessionMonitor(session);
-      session.monitor!.start();
+      session.monitor!
+        ..setPaused(_backgrounded)
+        ..start();
     }
-    unawaited(session.done.then((_) {
-      _markDisconnected(session);
-    }));
+    unawaited(session.done.then<void>(
+      (_) => _markDisconnected(session),
+      onError: (Object _) => _markDisconnected(session),
+    ));
   }
 
   void _captureCommands(ActiveTerminalSession session) {
@@ -324,84 +375,75 @@ class SessionController extends StateNotifier<SessionState> {
     for (final session in state.sessions) {
       session.monitor?.setPaused(backgrounded);
     }
-    if (backgrounded) {
-      _ensureBackgroundMaintenance();
-      unawaited(_maintainBackgroundConnections());
-      return;
-    }
-    _backgroundMaintenanceTimer?.cancel();
-    _backgroundMaintenanceTimer = null;
-    _backgroundReconnectAttempt = 0;
-    _nextBackgroundReconnect = null;
-    unawaited(reconnectDisconnected());
+    _healthTimer?.cancel();
+    _healthTimer = null;
+    _ensureHealthChecks();
+    _checkConnections();
+    if (!backgrounded) unawaited(reconnectDisconnected());
   }
 
-  void _ensureBackgroundMaintenance() {
-    if (!_backgrounded || state.sessions.isEmpty) return;
-    _backgroundMaintenanceTimer ??= Timer.periodic(
-      _backgroundMaintenanceInterval,
-      (_) => unawaited(_maintainBackgroundConnections()),
+  // A network change can leave the socket open without a usable SSH channel.
+  // Probe each connection separately, including immediately after iOS resumes.
+  void _ensureHealthChecks() {
+    if (_healthTimer != null || state.sessions.isEmpty) return;
+    _healthTimer = Timer.periodic(
+      Duration(seconds: _backgrounded ? 8 : 30),
+      (_) => _checkConnections(),
     );
   }
 
-  Future<void> _maintainBackgroundConnections() async {
-    if (!_backgrounded || _backgroundMaintenanceRunning || !mounted) return;
-    _backgroundMaintenanceRunning = true;
-    try {
-      for (final session in [...state.sessions]) {
-        if (!session.connected || session.closedByUser) continue;
-        try {
-          await session.ping();
-        } on Object {
-          _markDisconnected(session);
-          session.abort();
-        }
-        if (!mounted) return;
+  void _checkConnections() {
+    if (!mounted) return;
+    for (final session in state.sessions) {
+      if (!session.connected ||
+          session.closedByUser ||
+          !_probing.add(session)) {
+        continue;
       }
-      if (!state.sessions.any(
-        (session) => !session.connected && !session.closedByUser,
-      )) {
-        _backgroundReconnectAttempt = 0;
-        _nextBackgroundReconnect = null;
-        return;
-      }
-      final now = DateTime.now();
-      final next = _nextBackgroundReconnect;
-      if (next != null && now.isBefore(next)) return;
-      await reconnectDisconnected();
-      if (!mounted) return;
-      if (state.sessions.any(
-        (session) => !session.connected && !session.closedByUser,
-      )) {
-        final delay =
-            _backgroundReconnectDelays[_backgroundReconnectAttempt.clamp(
-          0,
-          _backgroundReconnectDelays.length - 1,
-        )];
-        _backgroundReconnectAttempt++;
-        _nextBackgroundReconnect = DateTime.now().add(delay);
-      } else {
-        _backgroundReconnectAttempt = 0;
-        _nextBackgroundReconnect = null;
-      }
-    } finally {
-      _backgroundMaintenanceRunning = false;
+      unawaited(_probe(session));
     }
   }
+
+  Future<void> _probe(ActiveTerminalSession session) async {
+    try {
+      await session.ping();
+    } catch (_) {
+      _markDisconnected(session);
+    } finally {
+      _probing.remove(session);
+    }
+  }
+
+  static bool _isEnter(String data) =>
+      data == '\r' || data == '\n' || data == '\r\n';
 
   void _markDisconnected(ActiveTerminalSession session) {
-    session.monitor?.stop();
-    if (session.closedByUser || !session.connected) return;
+    if (!mounted ||
+        session.closedByUser ||
+        !session.connected ||
+        !state.sessions.any((s) => identical(s, session))) {
+      return;
+    }
+    // Detach the old transport before publishing the state. Never queue
+    // keystrokes, pasted commands or an Enter for the replacement shell.
     session.connected = false;
-    session.terminal.write(
-      _backgrounded
-          ? '\r\n\x1b[33m连接已断开，正在后台自动恢复…\x1b[0m\r\n'
-          : '\r\n\x1b[33m连接已断开，返回前台后将自动重连。\x1b[0m\r\n',
-    );
-    if (!mounted) return;
+    session.terminal
+      ..onResize = null
+      ..onOutput = (text) {
+        if (_isEnter(text)) unawaited(retry(session));
+      }
+      ..useMainBuffer()
+      ..softReset();
+    session.input.clearModifiers();
+    session.abort();
+    _notice(session, '连接已断开，正在自动重连。按回车或轻点标签立即重试。');
     state = state.copyWith(sessions: [...state.sessions]);
-    _ensureBackgroundMaintenance();
-    if (_backgrounded) unawaited(_maintainBackgroundConnections());
+    if (_reconnectIndex(session) < 0) return;
+    if (_backgrounded) {
+      unawaited(_reconnect(session));
+    } else {
+      _scheduleRetry(session, _recoveries.putIfAbsent(session, _Recovery.new));
+    }
   }
 
   Future<void> _detectSystem(
@@ -496,6 +538,7 @@ class SessionController extends StateNotifier<SessionState> {
     final sessions = [...state.sessions];
     final removed = sessions.removeAt(index);
     _lastCommands.remove(removed.id);
+    _recoveries.remove(removed)?.timer?.cancel();
     var activeIndex = state.activeIndex;
     if (index < activeIndex) {
       activeIndex--;
@@ -504,12 +547,13 @@ class SessionController extends StateNotifier<SessionState> {
     }
     state = state.copyWith(
       sessions: sessions,
+      reconnectingIds: {...state.reconnectingIds}..remove(removed.id),
       activeIndex:
           sessions.isEmpty ? 0 : activeIndex.clamp(0, sessions.length - 1),
     );
     if (sessions.isEmpty) {
-      _backgroundMaintenanceTimer?.cancel();
-      _backgroundMaintenanceTimer = null;
+      _healthTimer?.cancel();
+      _healthTimer = null;
     }
     // Publish the removal before yielding, so concurrent closes and new
     // connections cannot be overwritten by an old tab list.
@@ -519,7 +563,11 @@ class SessionController extends StateNotifier<SessionState> {
 
   void send(String text, {bool enter = false}) {
     final session = state.visibleSession;
-    if (session == null || !session.connected) return;
+    if (session == null) return;
+    if (!session.connected) {
+      if (_isEnter(text) || (text.isEmpty && enter)) unawaited(retry(session));
+      return;
+    }
     sendToSession(session.id, text, enter: enter);
   }
 
@@ -540,7 +588,14 @@ class SessionController extends StateNotifier<SessionState> {
     for (final session in state.sessions) {
       session.monitor?.stop();
     }
-    _backgroundMaintenanceTimer?.cancel();
+    _healthTimer?.cancel();
+    for (final recovery in _recoveries.values) {
+      recovery.timer?.cancel();
+    }
+    for (final id in state.reconnectingIds) {
+      service.cancelConnection(id);
+    }
+    _recoveries.clear();
     super.dispose();
   }
 }

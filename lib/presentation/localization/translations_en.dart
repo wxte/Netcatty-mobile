@@ -34,8 +34,25 @@ const englishTranslations = <String, String>{
       'Selected terminals share your current permissions. Minimizing keeps the group and conversation. Closing Catty clears them.',
   '收起 Catty': 'Minimize Catty',
   '选择服务商': 'Select provider',
-  '原终端已断开，请关闭 Catty 后从已连接的终端重新打开。':
-      'The original terminal disconnected. Close Catty and reopen it from a connected terminal.',
+  '原终端已断开，重连后可在这里继续。':
+      'The original terminal disconnected. Continue here when it reconnects.',
+  '分组中的终端已断开，重连后可继续。':
+      'A terminal in this group disconnected. Continue when it reconnects.',
+  '原终端标签已关闭，请从需要的终端重新打开 Catty。':
+      'The original tab was closed. Open Catty from the terminal you want to use.',
+  '分组中的终端已关闭，请重新选择终端。':
+      'A terminal in this group was closed. Update the group selection.',
+  '连接中断，已停止后续步骤。请核对上次执行结果后再继续。':
+      'The connection was interrupted. Further steps have stopped. Check the last result before continuing.',
+  '连接已更换，请重新选择命令。': 'The connection changed. Select the command again.',
+  '轻点标签立即重连': 'Tap the tab to reconnect now',
+  '立即重连': 'Reconnect now',
+  '正在重连…': 'Reconnecting…',
+  '连接已断开，正在自动重连。按回车或轻点标签立即重试。':
+      'Disconnected. Reconnecting automatically. Press Enter or tap the tab to retry now.',
+  '重连已暂停，请检查认证或服务器指纹，按回车重试。':
+      'Reconnect paused. Check authentication or the server fingerprint, then press Enter to retry.',
+  '暂时无法连接，将继续自动重试。': 'Server unavailable. Automatic retries will continue.',
   '服务商配置已更改，请点右上角菜单重新选择服务商。':
       'Provider settings changed. Reselect a provider in the top-right menu.',
   '恢复 Catty': 'Restore Catty',

@@ -206,6 +206,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                                       );
                                     }
                                     final session = state.sessions[index];
+                                    final reconnecting = state.reconnectingIds
+                                        .contains(session.id);
                                     return ReorderableDelayedDragStartListener(
                                       key: ValueKey(
                                         'terminal-tab-${session.id}',
@@ -220,15 +222,26 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                                           selected: selectedPending == null &&
                                               state.activeIndex == index,
                                           showCheckmark: false,
-                                          avatar: Icon(
-                                            session.connected
-                                                ? Icons.circle
-                                                : Icons.error_outline,
-                                            size: session.connected ? 10 : 16,
-                                            color: session.connected
-                                                ? Colors.greenAccent
-                                                : Colors.orangeAccent,
-                                          ),
+                                          avatar: reconnecting
+                                              ? const SizedBox.square(
+                                                  dimension: 14,
+                                                  child:
+                                                      CircularProgressIndicator(
+                                                          strokeWidth: 2),
+                                                )
+                                              : session.connected
+                                                  ? const Icon(Icons.circle,
+                                                      size: 10,
+                                                      color: Colors.greenAccent)
+                                                  : Tooltip(
+                                                      message:
+                                                          localized('轻点标签立即重连'),
+                                                      child: const Icon(
+                                                          Icons.refresh,
+                                                          size: 18,
+                                                          color: Colors
+                                                              .orangeAccent),
+                                                    ),
                                           label: ConstrainedBox(
                                             constraints: BoxConstraints(
                                                 maxWidth:
@@ -242,12 +255,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
                                               overflow: TextOverflow.ellipsis,
                                             ),
                                           ),
-                                          onPressed: () => ref
-                                              .read(
+                                          onPressed: () {
+                                            final controller = ref.read(
                                                 sessionControllerProvider
-                                                    .notifier,
-                                              )
-                                              .activate(index),
+                                                    .notifier);
+                                            controller.activate(index);
+                                            if (!session.connected) {
+                                              unawaited(
+                                                  controller.retry(session));
+                                            }
+                                          },
                                           onDeleted: () =>
                                               _confirmClose(session),
                                         ),
@@ -658,68 +675,84 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
       }
       final panel = ResizableAiPanel(
         builder: (onResize) => Consumer(
-          builder: (context, panelRef, _) => AiChatSheet(
-            onMinimize: host?.minimize,
-            onClose: host?.close,
-            onResize: onResize,
-            handleKeyboardInsets: false,
-            host: session.host,
-            settings: panelRef.watch(settingsControllerProvider),
-            apiKey: apiKey,
-            service: service,
-            initialMessages: remember ? history.messages : const [],
-            initialSummary: remember ? history.summary : '',
-            workspace: workspace,
-            profiles: profiles,
-            initialProfileId: activeProfile,
-            initialProfileModel: preferredModel,
-            rememberHistory: remember,
-            onMessagesChanged: (_) {},
-            onTerminalContextChanged: (enabled) async {
-              final current = await repository.loadSettings();
-              await ref
-                  .read(settingsControllerProvider.notifier)
-                  .update(current.copyWith(aiIncludeTerminalContext: enabled));
-            },
-            terminalContext: directory.primary.readTerminal,
-            primaryConnected: directory.primary.isConnected,
-            availableSessions: directory.available,
-            onTargetCommand: directory.send,
-            onModelChanged: (model) async {
-              final current = await repository.loadSettings();
-              await ref.read(settingsControllerProvider.notifier).update(
-                    current.copyWith(aiModel: model),
-                  );
-            },
-            onReasoningEffortChanged: (effort) async {
-              final current = await repository.loadSettings();
-              await ref.read(settingsControllerProvider.notifier).update(
-                    current.copyWith(aiReasoningEffort: effort),
-                  );
-            },
-            // Catty's own commands use a separate exec channel on this
-            // session's SSH connection; Telnet has none (suggestions only).
-            commandRunner: directory.primary.runner,
-            onBackgroundAlert: (kind, title, body) {
-              if (!mounted) return;
-              host?.status(kind);
-              ref.read(liveActivityControllerProvider).cattyStatus(CattyAlert(
-                    kind: kind,
-                    title: title,
-                    body: body,
-                    sessionId: session.id,
-                  ));
-            },
-            onApprovalModeChanged: (mode) async {
-              final current = await repository.loadSettings();
-              await ref.read(settingsControllerProvider.notifier).update(
-                    current.copyWith(aiApprovalMode: mode),
-                  );
-            },
-            onCommand: (command, execute) async {
-              directory.send(directory.primary, command, execute);
-            },
-          ),
+          builder: (context, panelRef, _) {
+            final (_, reconnecting) = panelRef.watch(sessionControllerProvider
+                .select((s) => (s.sessions, s.reconnectingIds)));
+            final primary = directory.primary;
+            return AiChatSheet(
+              onMinimize: host?.minimize,
+              onClose: host?.close,
+              onResize: onResize,
+              handleKeyboardInsets: false,
+              host: session.host,
+              settings: panelRef.watch(settingsControllerProvider),
+              apiKey: apiKey,
+              service: service,
+              initialMessages: remember ? history.messages : const [],
+              initialSummary: remember ? history.summary : '',
+              workspace: workspace,
+              profiles: profiles,
+              initialProfileId: activeProfile,
+              initialProfileModel: preferredModel,
+              rememberHistory: remember,
+              onMessagesChanged: (_) {},
+              onTerminalContextChanged: (enabled) async {
+                final current = await repository.loadSettings();
+                await ref.read(settingsControllerProvider.notifier).update(
+                    current.copyWith(aiIncludeTerminalContext: enabled));
+              },
+              primaryTarget: primary,
+              terminalContext: primary.readTerminal,
+              primaryConnected: primary.isConnected,
+              isTabOpen: (target) => directory.sessionFor(target) != null,
+              isReconnecting: (target) =>
+                  reconnecting.contains(directory.sessionFor(target)?.id),
+              onRetryTerminal: (target) {
+                final tab = directory.sessionFor(target);
+                if (tab != null) {
+                  unawaited(panelRef
+                      .read(sessionControllerProvider.notifier)
+                      .retry(tab));
+                }
+              },
+              availableSessions: directory.available,
+              onTargetCommand: directory.send,
+              onModelChanged: (model) async {
+                final current = await repository.loadSettings();
+                await ref.read(settingsControllerProvider.notifier).update(
+                      current.copyWith(aiModel: model),
+                    );
+              },
+              onReasoningEffortChanged: (effort) async {
+                final current = await repository.loadSettings();
+                await ref.read(settingsControllerProvider.notifier).update(
+                      current.copyWith(aiReasoningEffort: effort),
+                    );
+              },
+              // Catty's own commands use a separate exec channel on this
+              // session's SSH connection; Telnet has none (suggestions only).
+              commandRunner: primary.runner,
+              onBackgroundAlert: (kind, title, body) {
+                if (!mounted) return;
+                host?.status(kind);
+                ref.read(liveActivityControllerProvider).cattyStatus(CattyAlert(
+                      kind: kind,
+                      title: title,
+                      body: body,
+                      sessionId: session.id,
+                    ));
+              },
+              onApprovalModeChanged: (mode) async {
+                final current = await repository.loadSettings();
+                await ref.read(settingsControllerProvider.notifier).update(
+                      current.copyWith(aiApprovalMode: mode),
+                    );
+              },
+              onCommand: (command, execute) async {
+                directory.send(primary, command, execute);
+              },
+            );
+          },
         ),
       );
       if (host != null) {

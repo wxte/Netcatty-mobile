@@ -40,7 +40,11 @@ class AiChatSheet extends StatefulWidget {
     this.initialProfileId,
     this.initialProfileModel,
     this.commandRunner,
+    this.primaryTarget,
     this.primaryConnected,
+    this.isTabOpen,
+    this.isReconnecting,
+    this.onRetryTerminal,
     this.availableSessions,
     this.onTargetCommand,
     this.onApprovalModeChanged,
@@ -73,7 +77,11 @@ class AiChatSheet extends StatefulWidget {
   /// connections that cannot open a separate channel (e.g. Telnet): Catty
   /// then only suggests commands.
   final AgentCommandRunner? commandRunner;
+  final AiSessionTarget? primaryTarget;
   final bool Function()? primaryConnected;
+  final bool Function(AiSessionTarget)? isTabOpen;
+  final bool Function(AiSessionTarget)? isReconnecting;
+  final void Function(AiSessionTarget)? onRetryTerminal;
   final List<AiSessionTarget> Function()? availableSessions;
   final void Function(AiSessionTarget target, String text, bool execute)?
       onTargetCommand;
@@ -133,6 +141,74 @@ class _AiChatSheetState extends State<AiChatSheet> {
   // intact and give each exact set of terminals its own in-memory history.
   AiTerminalGroup? _group;
   final _panelHistory = <String, AiConversation>{};
+  static const _disconnected = '原终端已断开，重连后可在这里继续。';
+  static const _memberOffline = '分组中的终端已断开，重连后可继续。';
+  static const _closed = '原终端标签已关闭，请从需要的终端重新打开 Catty。';
+  static const _memberClosed = '分组中的终端已关闭，请重新选择终端。';
+  static const _interrupted = '连接中断，已停止后续步骤。请核对上次执行结果后再继续。';
+  static const _connectionErrors = {
+    _disconnected,
+    _memberOffline,
+    _closed,
+    _memberClosed
+  };
+  bool _interruptedByDisconnect = false;
+
+  AiSessionTarget? get _offline {
+    final primary = widget.primaryTarget;
+    if (primary != null && !primary.isConnected()) return primary;
+    return _group?.members.where((target) => !target.isConnected()).firstOrNull;
+  }
+
+  String? get _connectionIssue {
+    final offline = _offline;
+    if (offline == null) {
+      return widget.primaryConnected?.call() == false ? _disconnected : null;
+    }
+    final closed = widget.isTabOpen?.call(offline) == false;
+    if (identical(offline, widget.primaryTarget)) {
+      return closed ? _closed : _disconnected;
+    }
+    return closed ? _memberClosed : _memberOffline;
+  }
+
+  // Keep the conversation and order, replacing only selected handles whose
+  // tab survived. A tab reopened on the same host gets a different alias.
+  AiTerminalGroup _refreshGroup(AiTerminalGroup previous) {
+    if (previous.connected || widget.primaryTarget == null) return previous;
+    final available = widget.availableSessions?.call();
+    if (available == null) return previous;
+    final current = {for (final target in available) target.alias: target};
+    var changed = false;
+    final members = previous.members.map((old) {
+      final next = current[old.alias];
+      if (old.isConnected() ||
+          next == null ||
+          !next.isConnected() ||
+          !identical(old.host, next.host)) {
+        return old;
+      }
+      changed = true;
+      return next;
+    }).toList();
+    return changed ? AiTerminalGroup(members) : previous;
+  }
+
+  void _refreshConnections(AiChatSheet oldWidget) {
+    if (widget.primaryTarget == null) return;
+    final previous = _group;
+    if (previous != null) _group = _refreshGroup(previous);
+    final issue = _connectionIssue;
+    if (_sending &&
+        (issue != null ||
+            !identical(oldWidget.primaryTarget, widget.primaryTarget) ||
+            !identical(previous, _group))) {
+      _interruptedByDisconnect = true;
+      _operation?.cancel();
+      _decide(false);
+    }
+    if (_error == null || _connectionErrors.contains(_error)) _error = issue;
+  }
 
   AgentCommandRunner? get _runner => _group == null
       ? widget.commandRunner
@@ -153,7 +229,8 @@ class _AiChatSheetState extends State<AiChatSheet> {
       uploadsEnabled: _includeContext,
     );
     if (!mounted || picked == null || _sending) return;
-    final next = picked.length < 2 ? null : AiTerminalGroup(picked);
+    final next =
+        picked.length < 2 ? null : _refreshGroup(AiTerminalGroup(picked));
     if (next?.key == _group?.key) return;
     final previous = _group?.key ?? '';
     final saved =
@@ -162,8 +239,10 @@ class _AiChatSheetState extends State<AiChatSheet> {
     // Joining additional terminals continues the current conversation.
     // Removing terminals restores the matching conversation, never forwarding
     // excluded terminals' output or model responses to a new group.
-    final expanding =
-        next != null && (_group?.members.every(next.members.contains) ?? true);
+    final expanding = next != null &&
+        (_group?.members.every((old) => next.members.any(
+                (m) => m.alias == old.alias && identical(m.host, old.host))) ??
+            true);
     final conversation = _panelHistory[next?.key ?? ''] ??
         (expanding ? saved : _panelHistory['']!);
     setState(() {
@@ -243,6 +322,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
     _summary = widget.initialSummary;
     _includeContext = widget.settings.aiIncludeTerminalContext;
     _remember = widget.rememberHistory;
+    if (widget.primaryTarget != null) _error = _connectionIssue;
   }
 
   void _updateProfiles(List<AiProviderProfile> profiles) {
@@ -275,6 +355,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
   @override
   void didUpdateWidget(AiChatSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _refreshConnections(oldWidget);
     // The settings tab remains accessible when Catty is minimized. Do not
     // continue a tool loop using superseded execution or sharing permissions.
     final settings = widget.settings;
@@ -351,12 +432,9 @@ class _AiChatSheetState extends State<AiChatSheet> {
   }
 
   bool _checkTargets() {
-    if (widget.primaryConnected?.call() == false) {
-      setState(() => _error = '原终端已断开，请关闭 Catty 后从已连接的终端重新打开。');
-      return false;
-    }
-    if (_group?.connected == false) {
-      setState(() => _error = '分组中的终端已断开，请重新选择终端');
+    final issue = _connectionIssue;
+    if (issue != null) {
+      setState(() => _error = issue);
       return false;
     }
     return true;
@@ -375,8 +453,13 @@ class _AiChatSheetState extends State<AiChatSheet> {
       return;
     }
     if (!_checkTargets()) return;
-    final token = AiCancellation();
+    _interruptedByDisconnect = false;
+    final pinned = _group?.members ??
+        [if (widget.primaryTarget case final primary?) primary];
+    final token =
+        AiCancellation(isCurrent: () => pinned.every((s) => s.isConnected()));
     _operation = token;
+    var submitted = false;
     _activeCommandLimit = AiAgent.commandLimitFor(_approval, widget.settings);
     setState(() {
       _effortConfirmed = null;
@@ -393,6 +476,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
       final history = _filteredHistory(_messages);
       setState(() {
         _appendMessage(AiChatMessage(role: AiChatRole.user, content: prompt));
+        submitted = true;
         _input.clear();
       });
       _notifyMessagesChanged();
@@ -437,6 +521,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
       } else {
         reply = await suggest();
       }
+      token.check();
       if (!mounted) return;
       setState(() {
         _appendMessage(reply);
@@ -449,7 +534,20 @@ class _AiChatSheetState extends State<AiChatSheet> {
       widget.onBackgroundAlert?.call('done', done, preview);
     } catch (error) {
       if (!mounted) return;
-      setState(() => _error = _needsProvider ? _providerChanged : '$error');
+      final interrupted =
+          _interruptedByDisconnect || pinned.any((s) => !s.isConnected());
+      // If the connection failed before the first step there is no step
+      // card to explain why this question stopped. Keep that context too.
+      if (submitted &&
+          interrupted &&
+          _messages.lastOrNull?.role == AiChatRole.user) {
+        _appendMessage(AiChatMessage(
+            role: AiChatRole.assistant, content: localized(_interrupted)));
+        _notifyMessagesChanged();
+      }
+      setState(() => _error = _needsProvider
+          ? _providerChanged
+          : _connectionIssue ?? (interrupted ? null : '$error'));
       if (error is AiCancelled) {
         widget.onBackgroundAlert?.call('idle', '', '');
       } else {
@@ -484,6 +582,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
     required AiCancellation token,
     required Future<AiChatMessage> Function() fallback,
   }) async {
+    final readTerminal = widget.terminalContext;
     final agent = AiAgent(
       service: widget.service,
       runner: runner,
@@ -510,7 +609,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
         }
       },
       readTerminal: () => includeContext && _includeContext
-          ? (_contextOverride ?? widget.terminalContext())
+          ? (_contextOverride ?? readTerminal())
           : '',
       filter: _filter,
     );
@@ -536,6 +635,7 @@ class _AiChatSheetState extends State<AiChatSheet> {
       // Only this question falls back. Never resubmit a request once the
       // agent has recorded a step, even if the provider later rejects tools.
       if (error is AiToolsUnsupported && agent.steps.isEmpty) {
+        token.check();
         const notice = '当前模型拒绝了工具调用，本次仅提供建议。下次提问仍按所选模式处理。';
         setState(() {
           _agentRunning = false;
@@ -549,7 +649,11 @@ class _AiChatSheetState extends State<AiChatSheet> {
         setState(() => _appendMessage(AiChatMessage(
               role: AiChatRole.assistant,
               content:
-                  localized(error is AiCancelled ? '已停止。' : '回复中断，请查看以上步骤的结果。'),
+                  localized(_interruptedByDisconnect || _connectionIssue != null
+                      ? _interrupted
+                      : error is AiCancelled
+                          ? '已停止。'
+                          : '回复中断，请查看以上步骤的结果。'),
               steps: List.unmodifiable(agent.steps),
             )));
         _notifyMessagesChanged();
@@ -806,6 +910,9 @@ class _AiChatSheetState extends State<AiChatSheet> {
 
   Future<void> _performCommand(String command, bool execute) async {
     if (_sending) return;
+    final primary = widget.primaryTarget;
+    final send = widget.onCommand;
+    if (_group == null && !_checkTargets()) return;
     if (command.contains(RegExp(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]'))) {
       setState(() => _error = '命令包含不可见控制字符，请复制后人工检查');
       return;
@@ -881,16 +988,17 @@ class _AiChatSheetState extends State<AiChatSheet> {
       if (!confirmed || !mounted) return;
     }
     try {
+      if ((destination ?? primary)?.isConnected() == false) {
+        setState(() => _error = _connectionIssue ?? '连接已更换，请重新选择命令。');
+        return;
+      }
       if (destination != null) {
-        if (!destination.isConnected()) {
-          setState(() => _error = '分组中的终端已断开，请重新选择终端');
-          return;
-        }
         widget.onTargetCommand!(destination, command, execute);
       } else {
-        await widget.onCommand(command, execute);
+        await send(command, execute);
       }
       if (!mounted) return;
+      setState(() => _error = null);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -1192,40 +1300,66 @@ class _AiChatSheetState extends State<AiChatSheet> {
     );
   }
 
-  Widget _errorMessage(ColorScheme colors, bool compact) => Container(
-        key: const ValueKey('ai-chat-error'),
-        width: double.infinity,
-        margin: EdgeInsets.fromLTRB(12, 0, 12, compact ? 0 : 8),
-        padding:
-            EdgeInsets.symmetric(horizontal: 12, vertical: compact ? 0 : 8),
-        decoration: BoxDecoration(
-          color: colors.errorContainer,
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Row(
-          children: [
-            Icon(Icons.error_outline, color: colors.onErrorContainer),
-            const SizedBox(width: 8),
-            Expanded(
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: compact ? 42 : 88),
-                child: SingleChildScrollView(
-                  child: LText(
-                    _error!,
-                    style: TextStyle(color: colors.onErrorContainer),
-                  ),
+  Widget _errorMessage(ColorScheme colors, bool compact) {
+    final target = _connectionErrors.contains(_error) ? _offline : null;
+    final retrying =
+        target != null && widget.isReconnecting?.call(target) == true;
+    final message = localized(retrying ? '正在重连…' : _error!);
+    return Container(
+      key: const ValueKey('ai-chat-error'),
+      width: double.infinity,
+      margin: EdgeInsets.fromLTRB(12, 0, 12, compact ? 0 : 8),
+      padding: EdgeInsets.symmetric(horizontal: 12, vertical: compact ? 0 : 8),
+      decoration: BoxDecoration(
+        color: colors.errorContainer,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.error_outline, color: colors.onErrorContainer),
+          const SizedBox(width: 8),
+          Expanded(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: compact ? 42 : 88),
+              child: SingleChildScrollView(
+                child: Text(
+                  target != null && _group != null
+                      ? '${target.alias} · ${target.label}  $message'
+                      : message,
+                  style: TextStyle(color: colors.onErrorContainer),
                 ),
               ),
             ),
+          ),
+          if (retrying)
+            const Padding(
+              padding: EdgeInsets.all(12),
+              child: SizedBox.square(
+                dimension: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            )
+          else if (widget.onRetryTerminal != null &&
+              (_error == _disconnected || _error == _memberOffline))
             IconButton(
-              tooltip: localized('关闭'),
-              visualDensity: VisualDensity.compact,
-              onPressed: () => setState(() => _error = null),
-              icon: const Icon(Icons.close, size: 18),
+              key: const ValueKey('ai-reconnect'),
+              tooltip: localized('立即重连'),
+              icon: const Icon(Icons.refresh),
+              onPressed: () {
+                final offline = _offline;
+                if (offline != null) widget.onRetryTerminal!(offline);
+              },
             ),
-          ],
-        ),
-      );
+          IconButton(
+            tooltip: localized('关闭'),
+            visualDensity: VisualDensity.compact,
+            onPressed: () => setState(() => _error = null),
+            icon: const Icon(Icons.close, size: 18),
+          ),
+        ],
+      ),
+    );
+  }
 
   Widget _buildHeader(BuildContext context, bool compact) => Padding(
         padding: compact
@@ -1583,11 +1717,10 @@ class _AiChatSheetState extends State<AiChatSheet> {
       );
 
   Future<void> _analyzeTerminal() async {
-    if (_sending) return;
+    if (_sending || !_checkTargets()) return;
     // Capture once, preview exactly that snapshot, and never infer exit status.
-    if (_group != null && (!_includeContext || !_group!.connected)) {
-      setState(
-          () => _error = !_includeContext ? '终端输出上传已关闭' : '分组中的终端已断开，请重新选择终端');
+    if (_group != null && !_includeContext) {
+      setState(() => _error = '终端输出上传已关闭');
       return;
     }
     final snapshot =

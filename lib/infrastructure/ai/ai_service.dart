@@ -29,6 +29,11 @@ class AiToolsUnsupported implements Exception {
 }
 
 class AiCancellation {
+  AiCancellation({this.isCurrent});
+
+  /// A request can be invalidated between the disconnect and the next
+  /// Flutter frame. Check its original connections before dispatching tools.
+  final bool Function()? isCurrent;
   final _cancelled = Completer<void>();
   bool? _effortConfirmed;
 
@@ -49,6 +54,7 @@ class AiCancellation {
   }
 
   void check() {
+    if (!isCancelled && isCurrent?.call() == false) cancel();
     if (isCancelled) throw const AiCancelled();
   }
 

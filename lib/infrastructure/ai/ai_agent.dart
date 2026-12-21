@@ -652,11 +652,11 @@ class AiAgent {
     publish();
     try {
       cancellation.check();
-      final result = await executor.run(
+      final result = await cancellation.bind(executor.run(
         command,
         timeout: timeout,
         cancellation: cancellation,
-      );
+      ));
       cancellation.check();
       step
         ..status = result.timedOut
