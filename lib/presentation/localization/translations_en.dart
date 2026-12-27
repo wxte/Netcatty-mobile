@@ -360,6 +360,7 @@ const englishTranslations = <String, String>{
   '大文件已暂停代码高亮': 'Highlighting paused for this large file',
   '多选': 'Select multiple',
   '全选': 'Select all',
+  '选整行': 'Select line',
   '剪切': 'Cut',
   '压缩': 'Compress',
   '删除所选文件': 'Delete selected files',

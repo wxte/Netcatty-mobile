@@ -11,6 +11,7 @@ import 'package:netcatty_mobile/domain/models/host.dart';
 import 'package:netcatty_mobile/domain/models/settings.dart';
 import 'package:netcatty_mobile/infrastructure/ssh/ssh_service.dart';
 import 'package:netcatty_mobile/infrastructure/storage/vault_repository.dart';
+import 'package:netcatty_mobile/presentation/localization/localized_widgets.dart';
 import 'package:netcatty_mobile/presentation/screens/terminal_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xterm2/xterm.dart';
@@ -468,6 +469,181 @@ void main() {
     expect(secondaryOutput, ['\x03']);
   });
 
+  List<String> captureCopies(WidgetTester tester) {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final copied = <String>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied.add(call.arguments['text'] as String);
+      }
+      if (call.method == 'Clipboard.getData') fail('unexpected paste');
+      return null;
+    });
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    return copied;
+  }
+
+  testWidgets('iPhone Select Line copies one complete soft-wrapped command',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 336);
+    addTearDown(tester.view.reset);
+    final target = session('First');
+    final sent = <String>[];
+    final terminal = target.terminal..onOutput = sent.add;
+    await pumpTerminals(tester, [target]);
+    await tester.pumpAndSettle();
+    final width = terminal.viewWidth;
+    final command = '  echo ${'x' * width} middle ${'z' * (width * 2)} 中文  ';
+    terminal.write('before\r\n$command\r\nafter');
+    await tester.pumpAndSettle();
+    final copied = captureCopies(tester);
+    final pane = find.byType(TerminalView);
+    final render = tester.state<TerminalViewState>(pane).renderTerminal;
+    // The word "middle" starts eight cells into the first continuation row.
+    final word = render.localToGlobal(render.getOffset(const CellOffset(9, 2)) +
+        Offset(0, render.cellSize.height / 2));
+    await tester.longPressAt(word);
+    await tester.pump();
+    final controller = tester.widget<TerminalView>(pane).controller!;
+    String selectedText() =>
+        terminal.buffer.getText(controller.selectionFor(terminal.buffer)!);
+    expect(selectedText(), 'middle');
+    final selectLine = find.byKey(const ValueKey('select-terminal-line'));
+    expect(selectLine.hitTestable(), findsOneWidget);
+    await tester.tap(selectLine);
+    await tester.pump();
+    expect(selectedText(), command);
+    expect(copied, isEmpty);
+    await tester.tap(find.byKey(const ValueKey('copy-terminal-selection')));
+    await tester.pump();
+    expect(copied, [command]);
+    expect(sent, isEmpty);
+    expect(controller.selection, isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('snapshot Select All fits narrow iPhones with large English text',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 568);
+    addTearDown(tester.view.reset);
+    final language = NetcattyLocalizations.language;
+    NetcattyLocalizations.use('en');
+    addTearDown(() => NetcattyLocalizations.use(language));
+    final first = session('First');
+    await pumpTerminals(tester, [first], tapToKeyboard: false);
+    first.terminal.write('\x1b[?1049h\x1b[Halpha beta');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('copy-terminal-selection')));
+    await tester.pumpAndSettle();
+    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final snapshot = tester
+        .widget<TextField>(find.byKey(const ValueKey('terminal-copy-snapshot')))
+        .controller!;
+    snapshot.selection = const TextSelection(baseOffset: 0, extentOffset: 5);
+    await tester.pumpAndSettle();
+    final selectAll =
+        find.byKey(const ValueKey('select-all-terminal-snapshot'));
+    expect(selectAll.hitTestable(), findsOneWidget);
+    expect(find.descendant(of: selectAll, matching: find.text('Select all')),
+        findsOneWidget);
+    await tester.tap(selectAll);
+    await tester.pumpAndSettle();
+    expect(snapshot.selection.textInside(snapshot.text), snapshot.text);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  for (final split in [false, true]) {
+    testWidgets(
+      split
+          ? 'iPhone Select All on blank space only copies the held split pane'
+          : 'iPhone Select All expands a word to include offscreen history and soft wraps',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize =
+            split ? const Size(568, 320) : const Size(390, 844);
+        if (split) {
+          tester.view.padding = const FakeViewPadding(left: 47, right: 47);
+        } else {
+          tester.view.viewInsets = const FakeViewPadding(bottom: 336);
+        }
+        addTearDown(tester.view.reset);
+        final first = session('First'), second = session('Second');
+        final sent = <String>[];
+        first.terminal.onOutput = sent.add;
+        second.terminal.onOutput = sent.add;
+        await pumpTerminals(tester, [first, second], tapToKeyboard: !split);
+        if (split) {
+          await tester.tap(find.byKey(const ValueKey('terminal-action-split')));
+        }
+        await tester.pumpAndSettle();
+        final views = find.byType(TerminalView);
+        expect(views, findsNWidgets(split ? 2 : 1));
+        final pane = views.last;
+        final view = tester.widget<TerminalView>(pane);
+        final terminal = view.terminal;
+        expect(terminal, same(split ? second.terminal : first.terminal));
+        (split ? first : second).terminal.write('unrelated output');
+        final lines = [
+          'start',
+          if (!split) ...[
+            'echo ${'x' * (terminal.viewWidth * 3 + 1)}',
+            for (var i = 0; i < 3 * terminal.viewHeight; i++) 'line $i',
+          ],
+          '',
+          'end 中文',
+        ];
+        terminal.write(lines.join('\r\n'));
+        await tester.pumpAndSettle();
+        final copied = captureCopies(tester);
+        final scroll = view.scrollController!;
+        if (split) {
+          await tester
+              .longPressAt(tester.getBottomRight(pane) - const Offset(24, 20));
+        } else {
+          expect(tester.testTextInput.isVisible, isTrue);
+          expect(scroll.position.maxScrollExtent, greaterThan(0));
+          scroll.jumpTo(scroll.position.maxScrollExtent / 2);
+          await tester.pump();
+          // Both ends of the complete buffer are outside the viewport.
+          final render = tester.state<TerminalViewState>(pane).renderTerminal;
+          final row = render.getCellOffset(render.size.center(Offset.zero)).y;
+          await tester.longPressAt(render.localToGlobal(
+              render.getOffset(CellOffset(2, row)) +
+                  Offset(0, render.cellSize.height / 2)));
+        }
+        await tester.pump();
+        final selectAll = find.byKey(const ValueKey('select-all-terminal'));
+        final copy = find.byKey(const ValueKey('copy-terminal-selection'));
+        expect(copy, split ? findsNothing : findsOneWidget);
+        expect(selectAll.hitTestable(), findsOneWidget);
+        expect(
+            tester.getRect(pane).contains(tester.getCenter(selectAll)), isTrue);
+        final offset = scroll.offset;
+        await tester.tap(selectAll);
+        await tester.pump();
+        final selection = view.controller!.selectionFor(terminal.buffer);
+        expect(selection, isNotNull);
+        expect(terminal.buffer.getText(selection), lines.join('\n'));
+        expect(copied, isEmpty);
+        expect(scroll.offset, closeTo(offset, 1));
+        expect(copy.hitTestable(), findsOneWidget);
+        expect(tester.getRect(pane).contains(tester.getCenter(copy)), isTrue);
+        await tester.tap(copy);
+        await tester.pump();
+        expect(copied, [lines.join('\n')]);
+        expect(sent, isEmpty);
+        expect(view.controller!.selection, isNull);
+        expect(copy, findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+  }
+
   testWidgets('long press pastes on blank cells and copies next to a selection',
       (tester) async {
     final first = session('First');
@@ -729,6 +905,17 @@ void main() {
       existing.terminal.write('\x1b[2J\x1b[Hnew tmux output');
       await tester.pump();
       expect(snapshot.controller!.text, captured);
+      snapshot.controller!.selection =
+          const TextSelection(baseOffset: 0, extentOffset: 5);
+      await tester.pump();
+      await tester
+          .tap(find.byKey(const ValueKey('select-all-terminal-snapshot')));
+      await tester.pump();
+      expect(
+          snapshot.controller!.selection.textInside(snapshot.controller!.text),
+          captured);
+      expect(copiedText, isNull);
+      expect(sent, isEmpty);
       snapshot.controller!.selection =
           const TextSelection(baseOffset: 0, extentOffset: 5);
       await tester.pump();

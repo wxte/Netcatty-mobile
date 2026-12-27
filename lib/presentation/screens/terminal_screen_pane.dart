@@ -477,6 +477,12 @@ class _TerminalPaneState extends State<_TerminalPane> {
                         widget.fontSize,
                     onCopy: selection == null ? null : _copySelection,
                     onPaste: _paste,
+                    onSelectAll: selection != null || _allTextRange() != null
+                        ? () => _selectRange(_allTextRange())
+                        : null,
+                    onSelectLine: _wrappedLine() == null
+                        ? null
+                        : () => _selectRange(_wrappedLine()),
                   ),
               ],
             ),
@@ -555,6 +561,53 @@ class _TerminalPaneState extends State<_TerminalPane> {
   void _dismissMenu() {
     if (_pasteAnchor != null) setState(() => _pasteAnchor = null);
     _controller.clearSelection();
+  }
+
+  // Use cell offsets, not string lengths. Include scrollback, but stop
+  // before the unused rows xterm allocates to fill the viewport.
+  BufferRangeLine? _allTextRange() {
+    final buffer = widget.session.terminal.buffer;
+    for (var row = buffer.height - 1; row >= 0; row--) {
+      final line = buffer.lines[row];
+      final end = line.getTrimmedLength(line.length);
+      if (end > 0) {
+        return BufferRangeLine(const CellOffset(0, 0), CellOffset(end, row));
+      }
+    }
+    return null;
+  }
+
+  // Offer the narrower action only within a single soft-wrapped line.
+  // Resolve the anchors again on tap in case output arrived meanwhile.
+  BufferRangeLine? _wrappedLine() {
+    final buffer = widget.session.terminal.buffer;
+    final selection = _controller.selectionFor(buffer)?.normalized;
+    if (selection == null) return null;
+    // getLineBoundary trims indentation. Keep typed spaces on both ends.
+    var first = selection.begin.y;
+    var last = first;
+    while (first > 0 && buffer.lines[first].isWrapped) {
+      first--;
+    }
+    while (last + 1 < buffer.height && buffer.lines[last + 1].isWrapped) {
+      last++;
+    }
+    if (first == last || selection.end.y > last) return null;
+    final tail = buffer.lines[last];
+    final line = BufferRangeLine(CellOffset(0, first),
+        CellOffset(tail.getTrimmedLength(tail.length), last));
+    return line == selection || !line.contains(selection.end) ? null : line;
+  }
+
+  void _selectRange(BufferRangeLine? range) {
+    if (range == null || _alternateScreen || widget.pictureInPicture) return;
+    final buffer = widget.session.terminal.buffer;
+    _pasteAnchor = null;
+    _controller.setSelection(
+      buffer.createAnchorFromOffset(range.begin),
+      buffer.createAnchorFromOffset(range.end),
+      mode: SelectionMode.line,
+    );
   }
 
   void _paste() {
@@ -726,6 +779,8 @@ class _TerminalEditMenu extends StatelessWidget {
     required this.cellHeight,
     required this.onCopy,
     required this.onPaste,
+    required this.onSelectAll,
+    required this.onSelectLine,
   });
 
   final Offset start;
@@ -733,6 +788,8 @@ class _TerminalEditMenu extends StatelessWidget {
   final double cellHeight;
   final VoidCallback? onCopy;
   final VoidCallback onPaste;
+  final VoidCallback? onSelectAll;
+  final VoidCallback? onSelectLine;
 
   @override
   Widget build(BuildContext context) {
@@ -746,21 +803,38 @@ class _TerminalEditMenu extends StatelessWidget {
       child: Material(
         color: scheme.surfaceContainerHigh,
         elevation: 4,
-        shape: StadiumBorder(side: BorderSide(color: scheme.outlineVariant)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(24),
+          side: BorderSide(color: scheme.outlineVariant),
+        ),
         clipBehavior: Clip.antiAlias,
-        child: Wrap(children: [
-          if (onCopy != null)
-            TextButton(
-              key: const ValueKey('copy-terminal-selection'),
-              onPressed: onCopy,
-              child: const LText('复制'),
-            ),
-          TextButton(
-            key: const ValueKey('paste-terminal-clipboard'),
-            onPressed: onPaste,
-            child: const LText('粘贴'),
-          ),
-        ]),
+        child: SingleChildScrollView(
+            primary: false,
+            child: Wrap(alignment: WrapAlignment.center, children: [
+              if (onCopy != null)
+                TextButton(
+                  key: const ValueKey('copy-terminal-selection'),
+                  onPressed: onCopy,
+                  child: const LText('复制'),
+                ),
+              TextButton(
+                key: const ValueKey('paste-terminal-clipboard'),
+                onPressed: onPaste,
+                child: const LText('粘贴'),
+              ),
+              if (onSelectAll != null)
+                TextButton(
+                  key: const ValueKey('select-all-terminal'),
+                  onPressed: onSelectAll,
+                  child: const LText('全选'),
+                ),
+              if (onSelectLine != null)
+                TextButton(
+                  key: const ValueKey('select-terminal-line'),
+                  onPressed: onSelectLine,
+                  child: const LText('选整行'),
+                ),
+            ])),
       ),
     );
   }
@@ -799,30 +873,48 @@ class _TerminalCopySheetState extends State<_TerminalCopySheet> {
         child: Column(children: [
           Row(children: [
             const SizedBox(width: 16),
-            const Expanded(child: LText('选择并复制')),
-            TextButton(
-              key: const ValueKey('paste-terminal-snapshot'),
-              onPressed: () => Navigator.pop(context, true),
-              child: const LText('粘贴'),
-            ),
-            ValueListenableBuilder<TextEditingValue>(
-              valueListenable: _text,
-              builder: (_, value, child) => TextButton(
-                key: const ValueKey('copy-terminal-snapshot'),
-                onPressed: () async {
-                  final selection = value.selection;
-                  final text = selection.isValid && !selection.isCollapsed
-                      ? selection.textInside(value.text)
-                      : value.text;
-                  await Clipboard.setData(ClipboardData(text: text));
-                  if (context.mounted) Navigator.pop(context);
-                },
-                child: LText(
-                    value.selection.isValid && !value.selection.isCollapsed
-                        ? '复制'
-                        : '复制全部'),
-              ),
-            ),
+            const Expanded(
+                child: LText('选择并复制',
+                    maxLines: 2, overflow: TextOverflow.ellipsis)),
+            Expanded(
+                flex: 3,
+                child: ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _text,
+                  builder: (_, value, child) {
+                    final selection = value.selection;
+                    final selected =
+                        selection.isValid && !selection.isCollapsed;
+                    return Wrap(alignment: WrapAlignment.end, children: [
+                      TextButton(
+                        key: const ValueKey('paste-terminal-snapshot'),
+                        onPressed: () => Navigator.pop(context, true),
+                        child: const LText('粘贴'),
+                      ),
+                      if (selected &&
+                          (selection.start > 0 ||
+                              selection.end < value.text.length))
+                        TextButton(
+                          key: const ValueKey('select-all-terminal-snapshot'),
+                          onPressed: () => _text.selection = TextSelection(
+                            baseOffset: 0,
+                            extentOffset: value.text.length,
+                          ),
+                          child: const LText('全选'),
+                        ),
+                      TextButton(
+                        key: const ValueKey('copy-terminal-snapshot'),
+                        onPressed: () async {
+                          final text = selected
+                              ? selection.textInside(value.text)
+                              : value.text;
+                          await Clipboard.setData(ClipboardData(text: text));
+                          if (context.mounted) Navigator.pop(context);
+                        },
+                        child: LText(selected ? '复制' : '复制全部'),
+                      )
+                    ]);
+                  },
+                )),
             IconButton(
                 tooltip: localized('关闭'),
                 onPressed: () => Navigator.pop(context),
